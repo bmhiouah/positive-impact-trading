@@ -13,17 +13,29 @@ from marketmind.data.models import PriceBar
 from marketmind.live_specs import load_live_specs, rule_and_exits, trading_symbols
 from marketmind.stock_specs.loader import (
     default_stocks_dir,
+    load_stock_spec,
     stock_spec_from_payload,
 )
 from marketmind.universe import Universe
 
 
 def test_load_live_specs_includes_eur_names() -> None:
+    """Enabled EUR listings reach the live runner; disabled AIR keeps EUR meta.
+
+    AIR (Airbus) stays in ``stocks/`` with ``currency: EUR`` so SMART does not
+    resolve to AAR Corp, but ``enabled: false`` because Aerospace/Defense maps
+    to the weapons exclusion. ``load_live_specs`` only returns enabled files.
+    """
     specs, by_ticker = load_live_specs(default_stocks_dir())
     assert "AAPL" in by_ticker
-    assert by_ticker["AIR"].currency == "EUR"
+    assert "AIR" not in by_ticker
     assert by_ticker["ASML"].currency == "EUR"
     assert all(s.enabled for s in specs)
+
+    air = load_stock_spec(default_stocks_dir() / "AIR.json")
+    assert air.ticker == "AIR"
+    assert air.enabled is False
+    assert air.currency == "EUR"
 
 
 def test_trading_symbols_prefer_specs() -> None:
