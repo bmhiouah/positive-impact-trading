@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Dict, Mapping, Optional, Protocol
 
+from marketmind import ib_compat  # noqa: F401 - before ib_insync (Py3.14)
+
 try:
     from ib_insync import Stock
 except ImportError:  # pragma: no cover - unit tests may stub Stock
