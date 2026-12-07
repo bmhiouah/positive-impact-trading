@@ -11,7 +11,9 @@ from marketmind.cockpit.state import (
     sync_status,
 )
 from marketmind.cockpit.tabs.overview import _orders_table
-from marketmind.cockpit.tabs.trading import _diagnosis, _render_allocation
+from marketmind.cockpit.tabs.trading import (
+    _diagnosis, _render_allocation, open_position_rows,
+)
 from marketmind.journal import allocation_of
 
 
@@ -80,14 +82,20 @@ def render(store=None) -> None:
         )
         return
 
-    positions = []
+    live_positions = None
     resting = []
     if state.algo_running and state.algo_runner is not None:
         try:
-            positions = state.algo_runner.adapter.get_positions() or []
+            live_positions = state.algo_runner.adapter.get_positions() or []
             resting = state.algo_runner.adapter.get_open_orders() or []
         except Exception as exc:  # noqa: BLE001
             st.caption(f"Could not read the live session: {exc}")
+            live_positions = None
+
+    # Always surface open longs: live IBKR while running, else journal.
+    position_rows = open_position_rows(
+        journal, live_positions, currency=currency,
+    )
 
     cash = theme.money(split.cash, currency) if split else "—"
     equity = theme.money(split.equity, currency) if split else "—"
@@ -96,8 +104,8 @@ def render(store=None) -> None:
                    f"Original {theme.money(pnl.original, currency)}"),
         theme.card("Cash", cash, "Idle, including accrued interest"),
         theme.card("Long equity", equity, "Open long positions"),
-        theme.card("Open positions", f"{len(positions)}" if state.algo_running else "—",
-                   "Live while the algo is running"),
+        theme.card("Open positions", f"{len(position_rows)}",
+                   "Journal brackets when stopped; live IBKR while running"),
     ])
 
     try:
@@ -116,15 +124,19 @@ def render(store=None) -> None:
             if st.button("🧪  Strategies", width="stretch", key="present_to_future"):
                 theme.go("Strategies")
 
-    theme.section("📂  Open positions", "What is held right now")
-    if not state.algo_running:
-        theme.empty(
-            "The algo is stopped",
-            "Positions show up here while it is running. Brackets already "
-            "sent stay at IBKR after you stop.",
-        )
-    elif positions:
-        st.dataframe(pd.DataFrame(positions), width="stretch", hide_index=True)
+    theme.section(
+        "📂  Open positions",
+        "What is held right now — take profit and stop set when the bracket "
+        "was sent",
+    )
+    if position_rows:
+        st.dataframe(pd.DataFrame(position_rows), width="stretch",
+                     hide_index=True)
+        if not state.algo_running:
+            st.caption(
+                "Algo is stopped. Rows come from open journal brackets; "
+                "resting TP/SL orders stay at IBKR."
+            )
     else:
         theme.empty("Flat", "No open long position.")
 

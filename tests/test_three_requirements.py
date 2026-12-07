@@ -330,3 +330,75 @@ def test_live_trading_nav_wires_allocation():
     assert app.MODES["Trading"] is present.render
     assert present._render_allocation is _render_allocation
     assert "_render_allocation" in inspect.getsource(present.render)
+
+
+def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
+    """Stopped-algo path: open journal brackets keep order-time TP/SL."""
+    from marketmind.cockpit.tabs.trading import open_position_rows
+    from marketmind.data import DataStore
+    from marketmind.journal import PaperJournal
+
+    store = DataStore(tmp_path / "open_pos.db")
+    journal = PaperJournal(store)
+    journal.record_bracket(
+        symbol="AAPL", side="BUY", quantity=10.0,
+        entry_order_id=10, entry_type="MKT", entry_price=100.0,
+        reference_price=100.0, take_profit_order_id=11,
+        take_profit_price=105.0, stop_loss_order_id=12,
+        stop_loss_price=97.0, status="Submitted",
+    )
+    journal.record_bracket(
+        symbol="SPX", side="BUY", quantity=2.0,
+        entry_order_id=20, entry_type="MKT", entry_price=5000.0,
+        reference_price=5000.0, take_profit_order_id=21,
+        take_profit_price=5200.0, stop_loss_order_id=22,
+        stop_loss_price=4800.0, status="Submitted",
+    )
+    rows = open_position_rows(journal, None, currency="USD")
+    store.close()
+    by_symbol = {r["Symbol"]: r for r in rows}
+    assert set(by_symbol) == {"AAPL", "SPX"}
+    assert by_symbol["AAPL"]["Take profit"] == "$105.00"
+    assert by_symbol["AAPL"]["Stop loss"] == "$97.00"
+    assert by_symbol["SPX"]["Take profit"] == "$5,200.00"
+    assert by_symbol["SPX"]["Stop loss"] == "$4,800.00"
+
+
+def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
+    """Running-algo path: live qty/value, TP/SL from journal."""
+    from marketmind.cockpit.tabs.trading import open_position_rows
+    from marketmind.data import DataStore
+    from marketmind.journal import PaperJournal
+
+    store = DataStore(tmp_path / "live_pos.db")
+    journal = PaperJournal(store)
+    journal.record_bracket(
+        symbol="MSFT", side="BUY", quantity=5.0,
+        entry_order_id=30, entry_type="MKT", entry_price=400.0,
+        reference_price=400.0, take_profit_order_id=31,
+        take_profit_price=420.0, stop_loss_order_id=32,
+        stop_loss_price=380.0, status="Submitted",
+    )
+    live = [{
+        "symbol": "MSFT", "position": 5.0, "avg_cost": 401.0,
+        "market_value": 2050.0,
+    }]
+    rows = open_position_rows(journal, live, currency="USD")
+    store.close()
+    assert len(rows) == 1
+    assert rows[0]["Symbol"] == "MSFT"
+    assert rows[0]["Qty"] == "5"
+    assert rows[0]["Take profit"] == "$420.00"
+    assert rows[0]["Stop loss"] == "$380.00"
+
+
+def test_present_open_positions_not_gated_on_algo_running():
+    """Trading present path must not hide Open positions when stopped."""
+    import inspect
+
+    from marketmind.cockpit.tabs import present
+
+    source = inspect.getsource(present.render)
+    assert "open_position_rows" in source
+    assert "The algo is stopped" not in source
+    assert "Positions show up here while it is running" not in source
