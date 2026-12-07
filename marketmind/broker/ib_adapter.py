@@ -277,45 +277,7 @@ def _non_negative(value: Any) -> Optional[float]:
     return number if number is not None and number >= 0 else None
 
 
-def _pick_tag(values, tags, default: float = 0.0) -> float:
-    """Read the first available account tag, preferring BASE/USD currencies."""
-    tag_list = tags if isinstance(tags, (tuple, list)) else (tags,)
-    matches = [v for v in values if v.tag in tag_list]
-    for currency in ("BASE", "USD", "EUR", ""):
-        for value in matches:
-            if value.currency == currency:
-                return _num(value.value, default)
-    return _num(matches[0].value, default) if matches else default
-
-
 _TEXT_SENTINELS = frozenset({"BASE", "TOTAL", "ALL", "NONE", "N/A", "-"})
-
-
-def _pick_text_tag(values, tags, default: str = "USD") -> str:
-    """Read a non-numeric account tag such as the base currency.
-
-    IBKR repeats the ``$LEDGER-*`` tags once per currency plus a synthetic
-    ``BASE`` summary row. On that row ``$LEDGER-Currency`` holds the literal
-    string ``BASE`` while ``$LEDGER-RealCurrency`` holds the real code (``EUR``
-    here). Respect the caller's tag order and discard sentinels, otherwise the
-    summary label is mistaken for a currency and the whole UI shows "BASE".
-    """
-    tag_list = tags if isinstance(tags, (tuple, list)) else (tags,)
-    matches = [v for v in values if v.tag in tag_list]
-
-    def clean(value) -> Optional[str]:
-        text = str(value.value).strip().upper()
-        return text if text and text not in _TEXT_SENTINELS else None
-
-    for tag in tag_list:
-        for currency in ("BASE", "USD", "EUR", ""):
-            for value in matches:
-                if value.tag == tag and value.currency == currency:
-                    text = clean(value)
-                    if text:
-                        return text
-    return default
-
 
 _ACCOUNT_TAGS: Dict[str, Any] = {
     "net_liquidation": ("NetLiquidation", "$LEDGER-NetLiquidationByCurrency"),
@@ -331,6 +293,115 @@ _ACCOUNT_TAGS: Dict[str, Any] = {
     "realized_pnl": ("RealizedPnL", "$LEDGER-RealizedPnL"),
     "accrued_cash": ("AccruedCash", "$LEDGER-AccruedCash"),
 }
+
+
+def _currency_row_order(prefer: Optional[str] = None) -> tuple:
+    """Prefer the BASE summary row, then the account's real currency.
+
+    Never hardcode USD ahead of EUR. On a EUR paper account IBKR still emits
+    per-currency ``AccruedCash`` / ``UnrealizedPnL`` rows; when the synthetic
+    BASE row is briefly missing, picking USD first mis-attributes idle-cash
+    interest as a tiny USD fragment (or a debit) and poisons the journal.
+    """
+    order: list = ["BASE"]
+    code = str(prefer or "").strip().upper()
+    if code and code not in _TEXT_SENTINELS and code not in order:
+        order.append(code)
+    order.append("")
+    return tuple(order)
+
+
+def _pick_tag(values, tags, default: float = 0.0,
+              prefer: Optional[str] = None) -> float:
+    """Read the first available account tag in base-currency order."""
+    tag_list = tags if isinstance(tags, (tuple, list)) else (tags,)
+    matches = [v for v in values if v.tag in tag_list]
+    if not matches:
+        return default
+    for currency in _currency_row_order(prefer):
+        for value in matches:
+            if str(value.currency or "").strip().upper() == currency:
+                return _num(value.value, default)
+    prefer_u = str(prefer or "").strip().upper()
+    if prefer_u:
+        for value in matches:
+            if str(value.currency or "").strip().upper() == prefer_u:
+                return _num(value.value, default)
+    return _num(matches[0].value, default)
+
+
+def _pick_text_tag(values, tags, default: str = "USD",
+                   prefer: Optional[str] = None) -> str:
+    """Read a non-numeric account tag such as the base currency.
+
+    IBKR repeats the ``$LEDGER-*`` tags once per currency plus a synthetic
+    ``BASE`` summary row. On that row ``$LEDGER-Currency`` holds the literal
+    string ``BASE`` while ``$LEDGER-RealCurrency`` holds the real code (``EUR``
+    here). Respect the caller's tag order and discard sentinels, otherwise the
+    summary label is mistaken for a currency and the whole UI shows "BASE".
+
+    When the BASE row is missing, prefer the account's known real currency over
+    a hardcoded USD-before-EUR scan order.
+    """
+    tag_list = tags if isinstance(tags, (tuple, list)) else (tags,)
+    matches = [v for v in values if v.tag in tag_list]
+
+    def clean(value) -> Optional[str]:
+        text = str(value.value).strip().upper()
+        return text if text and text not in _TEXT_SENTINELS else None
+
+    for tag in tag_list:
+        for currency in _currency_row_order(prefer):
+            for value in matches:
+                if (value.tag == tag
+                        and str(value.currency or "").strip().upper() == currency):
+                    text = clean(value)
+                    if text:
+                        return text
+    prefer_u = str(prefer or "").strip().upper()
+    if prefer_u and prefer_u not in _TEXT_SENTINELS:
+        return prefer_u
+    for tag in tag_list:
+        for value in matches:
+            if value.tag == tag:
+                text = clean(value)
+                if text:
+                    return text
+    return default
+
+
+def _infer_base_currency(values, default: str = "USD") -> str:
+    """Resolve the account's real currency without a USD-before-EUR bias.
+
+    Prefer ``$LEDGER-RealCurrency`` on the BASE summary row. If that row is
+    missing, pick the non-BASE currency whose ``NetLiquidation`` has the
+    largest absolute value — that is the ledger the idle cash lives on.
+    """
+    for tag in ("$LEDGER-RealCurrency", "$LEDGER-Currency"):
+        for value in values:
+            if value.tag != tag:
+                continue
+            if str(value.currency or "").strip().upper() != "BASE":
+                continue
+            text = str(value.value).strip().upper()
+            if text and text not in _TEXT_SENTINELS:
+                return text
+
+    net_tags = _ACCOUNT_TAGS["net_liquidation"]
+    tag_list = net_tags if isinstance(net_tags, (tuple, list)) else (net_tags,)
+    best_code = ""
+    best_abs = -1.0
+    for value in values:
+        if value.tag not in tag_list:
+            continue
+        code = str(value.currency or "").strip().upper()
+        if not code or code in _TEXT_SENTINELS:
+            continue
+        amount = abs(_num(value.value))
+        if amount > best_abs:
+            best_abs = amount
+            best_code = code
+    return best_code if best_code else default
 
 
 class IBKRAdapter:
@@ -658,12 +729,14 @@ class IBKRAdapter:
         values = ib.accountValues()
         if not values:
             raise RuntimeError("IBKR returned no account values")
-        kwargs = {name: _pick_tag(values, tags)
+        # Resolve the real account currency BEFORE reading numeric tags, so a
+        # missing BASE row cannot make USD AccruedCash/UnrealizedPnL win over
+        # the EUR cash ledger this paper account actually uses.
+        currency = _infer_base_currency(values, default="USD")
+        kwargs = {name: _pick_tag(values, tags, prefer=currency)
                   for name, tags in _ACCOUNT_TAGS.items()}
         kwargs["total_positions_value"] = kwargs["gross_position_value"]
-        kwargs["currency"] = _pick_text_tag(
-            values, ("$LEDGER-RealCurrency", "$LEDGER-Currency"), "USD"
-        )
+        kwargs["currency"] = currency
         return AccountSnapshot(
             timestamp_utc=datetime.now(timezone.utc),
             account_id=self._account,

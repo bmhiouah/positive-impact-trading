@@ -20,9 +20,11 @@ from marketmind import ib_compat  # noqa: F401 - Py3.14 event loop before ib_ins
 from marketmind import config
 from marketmind.broker.ib_adapter import (
     IBKRAdapter,
+    _infer_base_currency,
     _maybe_num,
     _num,
     _pick_tag,
+    _pick_text_tag,
     build_protected_entry,
     clean_legacy_order_fields,
     protective_stop,
@@ -139,6 +141,53 @@ def test_pick_tag_prefers_base_currency() -> None:
     assert _pick_tag(values, "NetLiquidation") == 200.0
     assert _pick_tag(values, ("TotalCashValue", "$LEDGER-TotalCashBalance")) == 90.0
     assert _pick_tag(values, "MissingTag", default=3.0) == 3.0
+
+
+def test_pick_tag_prefers_account_currency_not_usd_when_base_missing() -> None:
+    """EUR paper cash must not pick a USD AccruedCash fragment as interest.
+
+    Live Dec-7 failure mode: BASE ledger rows briefly absent, USD tags listed
+    first. Old order took AccruedCash=39 / a shallow USD UnrealizedPnL and the
+    journal residual flipped to fake debit interest while EUR cash still earned
+    credit AccruedCash (~1649).
+    """
+    values = [
+        # USD listed first — the old hardcoded order preferred this wrongly.
+        SimpleNamespace(tag="AccruedCash", value="39.0059005", currency="USD"),
+        SimpleNamespace(tag="AccruedCash", value="1649.58", currency="EUR"),
+        SimpleNamespace(tag="UnrealizedPnL", value="-6349.36", currency="USD"),
+        SimpleNamespace(tag="UnrealizedPnL", value="-11252.0", currency="EUR"),
+        SimpleNamespace(tag="NetLiquidation", value="50000", currency="USD"),
+        SimpleNamespace(tag="NetLiquidation", value="991702.738", currency="EUR"),
+    ]
+    base = _infer_base_currency(values)
+    assert base == "EUR"
+    assert _pick_tag(values, "AccruedCash", prefer=base) == pytest.approx(1649.58)
+    assert _pick_tag(values, "UnrealizedPnL", prefer=base) == pytest.approx(-11252.0)
+    assert _pick_tag(values, "NetLiquidation", prefer=base) == pytest.approx(991702.738)
+    # Correct EUR tags keep interest = ΔNetLiq − trading positive (credit).
+    total_change = 991702.738 - 1_001_470.70
+    trading = _pick_tag(values, "UnrealizedPnL", prefer=base)
+    interest = total_change - trading
+    assert interest == pytest.approx(1484.038)
+    assert interest > 0
+    # The USD-first bug produces the false negative residual users saw.
+    wrong_trading = _pick_tag(values, "UnrealizedPnL")  # no prefer, USD first match
+    assert wrong_trading == pytest.approx(-6349.36)
+    assert total_change - wrong_trading < 0
+
+
+def test_infer_base_currency_uses_base_real_currency_when_present() -> None:
+    values = [
+        SimpleNamespace(tag="$LEDGER-Currency", value="BASE", currency="BASE"),
+        SimpleNamespace(tag="$LEDGER-RealCurrency", value="EUR", currency="BASE"),
+        SimpleNamespace(tag="$LEDGER-RealCurrency", value="USD", currency="USD"),
+        SimpleNamespace(tag="$LEDGER-RealCurrency", value="EUR", currency="EUR"),
+    ]
+    assert _infer_base_currency(values) == "EUR"
+    assert _pick_text_tag(
+        values, ("$LEDGER-RealCurrency", "$LEDGER-Currency"), "USD"
+    ) == "EUR"
 
 
 def test_reference_price_prefers_bid_ask_mid() -> None:
