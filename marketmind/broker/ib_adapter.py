@@ -887,22 +887,62 @@ class IBKRAdapter:
                             timeout=self._op_timeout)
 
     def get_positions(self) -> List[Dict[str, Any]]:
+        """Open positions with market value when IBKR provides it.
+
+        Prefer ``ib.portfolio()`` (PortfolioItem has ``marketValue``). Bare
+        ``ib.positions()`` Position objects have no valuation fields — using
+        them alone made Allocation-by-stock treat every long as ~0 vs cash
+        and the donut looked cash-only right after Start Algo.
+        """
         ib = self._require_ib()
-        rows = self._submit(lambda: list(ib.positions()), timeout=self._op_timeout)
-        return [
-            {
-                "symbol": p.contract.symbol,
-                "con_id": p.contract.conId,
-                "exchange": getattr(p.contract, "primaryExchange", None),
-                "currency": p.contract.currency,
-                "position": _num(p.position),
-                "avg_cost": _num(p.avgCost),
-                "market_price": _num(getattr(p, "marketPrice", 0.0)),
-                "market_value": _num(getattr(p, "marketValue", 0.0)),
-                "unrealized_pnl": _num(getattr(p, "unrealizedPNL", 0.0)),
-            }
-            for p in rows
-        ]
+
+        def _read() -> List[Dict[str, Any]]:
+            portfolio = list(ib.portfolio())
+            if portfolio:
+                rows: List[Dict[str, Any]] = []
+                for p in portfolio:
+                    qty = _num(p.position)
+                    avg = _num(getattr(p, "averageCost", None)
+                               or getattr(p, "avgCost", 0.0))
+                    mkt = _num(getattr(p, "marketValue", 0.0))
+                    if mkt == 0.0 and qty and avg:
+                        mkt = qty * avg
+                    contract = p.contract
+                    rows.append({
+                        "symbol": contract.symbol,
+                        "con_id": contract.conId,
+                        "exchange": getattr(contract, "primaryExchange", None),
+                        "currency": contract.currency,
+                        "position": qty,
+                        "avg_cost": avg,
+                        "market_price": _num(getattr(p, "marketPrice", 0.0)),
+                        "market_value": mkt,
+                        "unrealized_pnl": _num(
+                            getattr(p, "unrealizedPNL", 0.0)),
+                    })
+                return rows
+
+            # Fallback before portfolio events arrive: cost ≈ value.
+            return [
+                {
+                    "symbol": p.contract.symbol,
+                    "con_id": p.contract.conId,
+                    "exchange": getattr(p.contract, "primaryExchange", None),
+                    "currency": p.contract.currency,
+                    "position": _num(p.position),
+                    "avg_cost": _num(p.avgCost),
+                    "market_price": _num(getattr(p, "marketPrice", 0.0)),
+                    "market_value": (
+                        _num(getattr(p, "marketValue", 0.0))
+                        or (_num(p.position) * _num(p.avgCost))
+                    ),
+                    "unrealized_pnl": _num(
+                        getattr(p, "unrealizedPNL", 0.0)),
+                }
+                for p in ib.positions()
+            ]
+
+        return self._submit(_read, timeout=self._op_timeout)
 
     def get_open_orders(self) -> List[Dict[str, Any]]:
         ib = self._require_ib()

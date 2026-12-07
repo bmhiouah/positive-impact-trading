@@ -319,6 +319,43 @@ def test_allocation_figure_customdata():
     assert "Value" in trace.hovertemplate
 
 
+def test_allocation_figure_uses_avg_cost_when_market_value_missing():
+    """Bare IB Position rows have no marketValue — must not size by share count."""
+    from marketmind.cockpit.tabs.trading import _allocation_figure
+
+    fig = _allocation_figure(
+        [{"symbol": "AAPL", "position": 10, "market_value": 0.0, "avg_cost": 250.0}],
+        cash=500.0,
+        currency="USD",
+    )
+    trace = fig.data[0]
+    assert list(trace.labels) == ["AAPL", "Cash"]
+    assert trace.values[0] == pytest.approx(2500.0)
+    assert trace.values[1] == pytest.approx(500.0)
+
+
+def test_resolve_allocation_holdings_keeps_journal_when_live_empty(tmp_path):
+    """Start Algo empty live feed must not wipe open journal longs from the donut."""
+    from marketmind.cockpit.tabs.trading import resolve_allocation_holdings
+    from marketmind.data import DataStore
+    from marketmind.journal import PaperJournal
+
+    store = DataStore(tmp_path / "alloc_fallback.db")
+    journal = PaperJournal(store)
+    journal.record_bracket(
+        symbol="AAPL", side="BUY", quantity=10.0,
+        entry_order_id=10, entry_type="MKT", entry_price=100.0,
+        reference_price=100.0, take_profit_order_id=11,
+        take_profit_price=105.0, stop_loss_order_id=12,
+        stop_loss_price=97.0, status="Submitted",
+    )
+    assert resolve_allocation_holdings(journal, [])[0]["symbol"] == "AAPL"
+    assert resolve_allocation_holdings(journal, None)[0]["symbol"] == "AAPL"
+    live = [{"symbol": "MSFT", "position": 3.0, "market_value": 1200.0}]
+    assert resolve_allocation_holdings(journal, live)[0]["symbol"] == "MSFT"
+    store.close()
+
+
 def test_live_trading_nav_wires_allocation():
     """Trading nav mounts present.render; that path must call the donut."""
     import inspect
@@ -330,6 +367,11 @@ def test_live_trading_nav_wires_allocation():
     assert app.MODES["Trading"] is present.render
     assert present._render_allocation is _render_allocation
     assert "_render_allocation" in inspect.getsource(present.render)
+    assert "resolve_allocation_holdings" in inspect.getsource(
+        __import__(
+            "marketmind.cockpit.tabs.trading", fromlist=["_render_allocation"]
+        )._render_allocation
+    )
 
 
 def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
@@ -390,6 +432,28 @@ def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
     assert rows[0]["Qty"] == "5"
     assert rows[0]["Take profit"] == "$420.00"
     assert rows[0]["Stop loss"] == "$380.00"
+
+
+def test_open_position_rows_empty_live_falls_back_to_journal(tmp_path):
+    """Empty live list after Start Algo must keep journal open longs."""
+    from marketmind.cockpit.tabs.trading import open_position_rows
+    from marketmind.data import DataStore
+    from marketmind.journal import PaperJournal
+
+    store = DataStore(tmp_path / "empty_live.db")
+    journal = PaperJournal(store)
+    journal.record_bracket(
+        symbol="AAPL", side="BUY", quantity=10.0,
+        entry_order_id=40, entry_type="MKT", entry_price=100.0,
+        reference_price=100.0, take_profit_order_id=41,
+        take_profit_price=105.0, stop_loss_order_id=42,
+        stop_loss_price=97.0, status="Submitted",
+    )
+    rows = open_position_rows(journal, [], currency="USD")
+    store.close()
+    assert len(rows) == 1
+    assert rows[0]["Symbol"] == "AAPL"
+    assert rows[0]["Take profit"] == "$105.00"
 
 
 def test_present_open_positions_not_gated_on_algo_running():
