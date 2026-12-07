@@ -315,10 +315,15 @@ class PaperJournal:
             base = self.baseline()
             # Never persist IBKR's synthetic "BASE" label: fall back to the
             # baseline's real code, or the legacy default if none is known yet.
+            # Once the baseline holds a real ISO code, keep every daily row on
+            # that same account currency — a transient USD tag must not relabel
+            # a EUR paper account (and its interest) mid-journal.
             currency = str(snapshot.currency or "").strip().upper()
-            if not _is_currency_code(currency):
-                fallback = str(base.currency if base else "").strip().upper()
-                currency = fallback if _is_currency_code(fallback) else "USD"
+            baseline_ccy = str(base.currency if base else "").strip().upper()
+            if _is_currency_code(baseline_ccy):
+                currency = baseline_ccy
+            elif not _is_currency_code(currency):
+                currency = "USD"
             original = base.original_capital if base else snapshot.net_liquidation
             current = float(snapshot.net_liquidation)
             total_change = current - float(original)

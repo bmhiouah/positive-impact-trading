@@ -142,6 +142,7 @@ overwrites them with API metadata.
 | A missing quote must not fail the batch. | `sync()` treats quotes as best-effort; a quote warning never changes a successful history sync's status to `error`, because `coverage()` derives freshness from that status. |
 | `$LEDGER-Currency` on the synthetic `BASE` summary row contains the literal string `BASE`, while `$LEDGER-RealCurrency` contains the real code (`EUR` here). | `_pick_text_tag()` respects tag order and discards sentinels (`BASE`, `TOTAL`, `ALL`, `NONE`). The journal also refuses to persist anything that is not a 3-letter ISO code. |
 | `AccruedCash` grows on idle cash even with zero positions. | `accrued_cash` is recorded and the residual is shown as `interest_and_other`, never as trading P&L. |
+| Multi-currency ledgers list USD rows before EUR; when the synthetic `BASE` summary row is briefly missing, a hardcoded USD-before-EUR tag order picked a tiny USD `AccruedCash` / `UnrealizedPnL` fragment and made idle EUR cash look like negative interest. | `_infer_base_currency()` resolves the real account currency first (BASE `RealCurrency`, else largest `|NetLiquidation|`). Numeric tags then prefer `BASE`, then that currency — never USD ahead of EUR. Daily journal rows stay locked to the baseline ISO code. |
 
 The paper account's base currency is **EUR**. Money formatting is derived from
 the API tag, never hardcoded.

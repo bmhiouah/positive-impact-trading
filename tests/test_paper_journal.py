@@ -49,6 +49,71 @@ def test_accrued_interest_is_cash_not_equity(journal) -> None:
     assert allocation_of(_snap(0.0, 0.0)).total == 0.0
 
 
+def test_idle_cash_records_positive_interest_not_debit(journal) -> None:
+    """Cash on hand earns credit interest; the residual must not look like a loan."""
+    journal.ensure_baseline(AccountSnapshot(
+        timestamp_utc=datetime.now(timezone.utc),
+        account_id="DUR251791",
+        net_liquidation=1_001_470.70,
+        total_cash_value=1_001_470.70,
+        cash_balance=1_001_470.70,
+        gross_position_value=0.0,
+        accrued_cash=164.90,
+        currency="EUR",
+    ))
+    current = AccountSnapshot(
+        timestamp_utc=datetime.now(timezone.utc),
+        account_id="DUR251791",
+        net_liquidation=1_001_527.15,
+        total_cash_value=1_001_305.80,
+        cash_balance=1_001_305.80,
+        gross_position_value=0.0,
+        realized_pnl=0.0,
+        unrealized_pnl=0.0,
+        accrued_cash=221.35,
+        currency="EUR",
+    )
+    journal.record(current)
+    row = journal.latest()
+    assert row["cash"] == pytest.approx(1_001_527.15)
+    assert row["interest_pnl"] == pytest.approx(56.45)
+    assert row["interest_pnl"] > 0
+    assert row["accrued_cash"] == pytest.approx(221.35)
+    pnl = journal.pnl_breakdown(current)
+    assert pnl.interest_and_other == pytest.approx(56.45)
+    assert pnl.interest_and_other > 0
+
+
+def test_daily_row_keeps_baseline_currency_against_usd_glitch(journal) -> None:
+    """A transient USD tag must not relabel the EUR journal or its interest."""
+    journal.ensure_baseline(AccountSnapshot(
+        timestamp_utc=datetime.now(timezone.utc),
+        account_id="DUR251791",
+        net_liquidation=1_001_470.70,
+        total_cash_value=1_001_470.70,
+        cash_balance=1_001_470.70,
+        currency="EUR",
+    ))
+    # Economics are EUR credit interest; only the currency tag is poisoned.
+    journal.record(AccountSnapshot(
+        timestamp_utc=datetime.now(timezone.utc),
+        account_id="DUR251791",
+        net_liquidation=1_001_527.15,
+        total_cash_value=1_001_305.80,
+        cash_balance=1_001_305.80,
+        gross_position_value=0.0,
+        realized_pnl=0.0,
+        unrealized_pnl=0.0,
+        accrued_cash=221.35,
+        currency="USD",
+    ))
+    row = journal.latest()
+    assert row["currency"] == "EUR"
+    assert row["accrued_cash"] == pytest.approx(221.35)
+    assert row["interest_pnl"] == pytest.approx(56.45)
+    assert row["interest_pnl"] > 0
+
+
 def test_baseline_is_written_once_and_never_overwritten(journal) -> None:
     assert journal.baseline() is None
     first = journal.ensure_baseline(_snap(1_000_000.0, 1_000_000.0))
