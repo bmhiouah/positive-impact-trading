@@ -186,13 +186,63 @@ def _bracket_by_symbol(journal) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _as_float(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _open_position_row(
+    *,
+    symbol: str,
+    quantity: float,
+    avg_cost: Optional[float],
+    value: Optional[float],
+    take_profit: Optional[float],
+    stop_loss: Optional[float],
+    currency: str,
+) -> Dict[str, str]:
+    """One Open positions table row with the full column set."""
+    cost_basis = (
+        quantity * avg_cost
+        if avg_cost is not None and quantity > 0
+        else None
+    )
+    # Prefer a live mark when present; otherwise show cost basis as Value.
+    display_value = value if value is not None else cost_basis
+    potential_win = None
+    potential_loss = None
+    if avg_cost is not None and quantity > 0:
+        if take_profit is not None:
+            potential_win = (take_profit - avg_cost) * quantity
+        if stop_loss is not None:
+            potential_loss = (avg_cost - stop_loss) * quantity
+    return {
+        "Symbol": symbol,
+        "Quantity": f"{quantity:,.0f}",
+        "Value": theme.money_or_dash(display_value, currency),
+        "Avg cost": theme.money_or_dash(avg_cost, currency),
+        "Market value": theme.money_or_dash(cost_basis, currency),
+        "TP": theme.money_or_dash(take_profit, currency),
+        "SL": theme.money_or_dash(stop_loss, currency),
+        "Potential win": theme.money_or_dash(potential_win, currency),
+        "Potential loss": theme.money_or_dash(potential_loss, currency),
+    }
+
+
 def open_position_rows(
     journal,
     live_positions: Optional[List[Dict[str, Any]]] = None,
     *,
     currency: str = "USD",
 ) -> List[Dict[str, str]]:
-    """Display rows for Open positions, always including order-time TP/SL.
+    """Display rows for Open positions with the full column set.
+
+    Columns: Symbol, Quantity, Value, Avg cost, Market value (qty×avg cost),
+    TP, SL, Potential win (if TP hit), Potential loss (if SL hit).
 
     Prefer live IBKR longs when the feed has any; an empty live list falls
     back to journal open brackets so Start Algo cannot blank the table.
@@ -207,17 +257,15 @@ def open_position_rows(
             qty = float(pos.get("position") or 0.0)
             symbol = str(pos.get("symbol") or "?")
             br = brackets.get(symbol, {})
-            rows.append({
-                "Symbol": symbol,
-                "Qty": f"{qty:,.0f}",
-                "Avg cost": theme.money_or_dash(pos.get("avg_cost"), currency),
-                "Market value": theme.money_or_dash(
-                    pos.get("market_value"), currency),
-                "Take profit": theme.money_or_dash(
-                    br.get("take_profit_price"), currency),
-                "Stop loss": theme.money_or_dash(
-                    br.get("stop_loss_price"), currency),
-            })
+            rows.append(_open_position_row(
+                symbol=symbol,
+                quantity=qty,
+                avg_cost=_as_float(pos.get("avg_cost")),
+                value=_as_float(pos.get("market_value")),
+                take_profit=_as_float(br.get("take_profit_price")),
+                stop_loss=_as_float(br.get("stop_loss_price")),
+                currency=currency,
+            ))
         return rows
 
     for trade in journal.open_trades():
@@ -227,15 +275,16 @@ def open_position_rows(
         entry = trade.get("entry_price")
         if entry is None:
             entry = trade.get("reference_price")
-        rows.append({
-            "Symbol": str(trade["symbol"]),
-            "Qty": f"{qty:,.0f}",
-            "Entry": theme.money_or_dash(entry, currency),
-            "Take profit": theme.money_or_dash(
-                trade.get("take_profit_price"), currency),
-            "Stop loss": theme.money_or_dash(
-                trade.get("stop_loss_price"), currency),
-        })
+        avg = _as_float(entry)
+        rows.append(_open_position_row(
+            symbol=str(trade["symbol"]),
+            quantity=qty,
+            avg_cost=avg,
+            value=(qty * avg) if avg is not None else None,
+            take_profit=_as_float(trade.get("take_profit_price")),
+            stop_loss=_as_float(trade.get("stop_loss_price")),
+            currency=currency,
+        ))
     return rows
 
 
@@ -486,7 +535,8 @@ def render(store=None) -> None:
     else:
         theme.section(
             "Open positions",
-            "Journal open brackets with take profit and stop set at order time",
+            "Symbol, quantity, value, avg cost, market value (qty×avg cost), "
+            "TP, SL, potential win/loss",
         )
         rows = open_position_rows(journal, None, currency=currency)
         if rows:
