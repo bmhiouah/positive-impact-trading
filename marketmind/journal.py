@@ -187,6 +187,30 @@ class PaperJournal:
             )
             """
         )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_propositions (
+                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at_utc     TEXT NOT NULL,
+                session_date       TEXT NOT NULL,
+                symbol             TEXT NOT NULL,
+                quantity           REAL NOT NULL,
+                entry_ref          REAL NOT NULL,
+                stop_price         REAL NOT NULL,
+                target_price       REAL,
+                rationale          TEXT,
+                strategy_key       TEXT,
+                rank               INTEGER NOT NULL DEFAULT 0,
+                score              REAL NOT NULL DEFAULT 0,
+                compliance_ok      INTEGER NOT NULL DEFAULT 0,
+                compliance_note    TEXT,
+                status             TEXT NOT NULL DEFAULT 'pending',
+                resolved_at_utc    TEXT,
+                account_id         TEXT,
+                note               TEXT
+            )
+            """
+        )
         self._migrate()
         c.commit()
 
@@ -545,6 +569,135 @@ class PaperJournal:
                 (int(exit_order_id), symbol),
             )
             self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Trade propositions (human validation before paper submit)
+    # ------------------------------------------------------------------
+
+    def expire_pending_propositions(self, *, before_session: Optional[str] = None) -> int:
+        """Mark still-pending props as expired (optionally older than a session)."""
+        with self._lock:
+            if before_session:
+                cur = self.conn.execute(
+                    """UPDATE paper_propositions
+                          SET status = 'expired', resolved_at_utc = ?
+                        WHERE lower(status) = 'pending'
+                          AND session_date < ?""",
+                    (_utcnow(), before_session),
+                )
+            else:
+                cur = self.conn.execute(
+                    """UPDATE paper_propositions
+                          SET status = 'expired', resolved_at_utc = ?
+                        WHERE lower(status) = 'pending'""",
+                    (_utcnow(),),
+                )
+            self.conn.commit()
+            return int(cur.rowcount or 0)
+
+    def record_propositions(self, rows: List[Dict[str, Any]]) -> List[int]:
+        """Insert sized entry ideas as ``pending``. Returns new row ids."""
+        ids: List[int] = []
+        if not rows:
+            return ids
+        with self._lock:
+            for row in rows:
+                cur = self.conn.execute(
+                    """INSERT INTO paper_propositions
+                       (created_at_utc, session_date, symbol, quantity,
+                        entry_ref, stop_price, target_price, rationale,
+                        strategy_key, rank, score, compliance_ok,
+                        compliance_note, status, account_id, note)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                               'pending', ?, ?)""",
+                    (
+                        _utcnow(),
+                        str(row["session_date"]),
+                        str(row["symbol"]),
+                        float(row["quantity"]),
+                        float(row["entry_ref"]),
+                        float(row["stop_price"]),
+                        row.get("target_price"),
+                        row.get("rationale"),
+                        row.get("strategy_key"),
+                        int(row.get("rank") or 0),
+                        float(row.get("score") or 0.0),
+                        1 if row.get("compliance_ok") else 0,
+                        row.get("compliance_note"),
+                        row.get("account_id"),
+                        row.get("note"),
+                    ),
+                )
+                ids.append(int(cur.lastrowid))
+            self.conn.commit()
+        return ids
+
+    def pending_propositions(self) -> List[Dict[str, Any]]:
+        """Open propositions waiting for Approve / Reject."""
+        rows = self.conn.execute(
+            """SELECT id, created_at_utc, session_date, symbol, quantity,
+                      entry_ref, stop_price, target_price, rationale,
+                      strategy_key, rank, score, compliance_ok,
+                      compliance_note, status, account_id, note
+               FROM paper_propositions
+               WHERE lower(status) = 'pending'
+               ORDER BY rank ASC, id ASC"""
+        ).fetchall()
+        keys = (
+            "id", "created_at_utc", "session_date", "symbol", "quantity",
+            "entry_ref", "stop_price", "target_price", "rationale",
+            "strategy_key", "rank", "score", "compliance_ok",
+            "compliance_note", "status", "account_id", "note",
+        )
+        out = []
+        for row in rows:
+            item = dict(zip(keys, row))
+            item["compliance_ok"] = bool(item["compliance_ok"])
+            out.append(item)
+        return out
+
+    def get_proposition(self, proposition_id: int) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute(
+            """SELECT id, created_at_utc, session_date, symbol, quantity,
+                      entry_ref, stop_price, target_price, rationale,
+                      strategy_key, rank, score, compliance_ok,
+                      compliance_note, status, account_id, note
+               FROM paper_propositions WHERE id = ?""",
+            (int(proposition_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        keys = (
+            "id", "created_at_utc", "session_date", "symbol", "quantity",
+            "entry_ref", "stop_price", "target_price", "rationale",
+            "strategy_key", "rank", "score", "compliance_ok",
+            "compliance_note", "status", "account_id", "note",
+        )
+        item = dict(zip(keys, row))
+        item["compliance_ok"] = bool(item["compliance_ok"])
+        return item
+
+    def set_proposition_status(
+        self,
+        proposition_id: int,
+        status: str,
+        *,
+        note: Optional[str] = None,
+    ) -> bool:
+        """Update one proposition's status. Returns False when missing."""
+        with self._lock:
+            existing = self.get_proposition(proposition_id)
+            if existing is None:
+                return False
+            self.conn.execute(
+                """UPDATE paper_propositions
+                      SET status = ?, resolved_at_utc = ?,
+                          note = COALESCE(?, note)
+                    WHERE id = ?""",
+                (str(status), _utcnow(), note, int(proposition_id)),
+            )
+            self.conn.commit()
+            return True
 
     def has_submitted_entry(self, symbol: str) -> bool:
         """True when this symbol already had a bracket actually sent to IBKR.

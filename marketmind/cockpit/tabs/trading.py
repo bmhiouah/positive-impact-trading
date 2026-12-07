@@ -1,12 +1,15 @@
-"""Trading — Start / Stop Algo, plus a real explanation of what each cycle did.
+"""Trading — Start / Stop Algo, validate propositions, per-stock allocation.
 
 No connection settings on purpose: one fixed IB Gateway paper session, capital
-read from the account via the API, one momentum rule, a trailing stop.
+read from the account via the API, file-driven universe, human-validated entries.
 """
 
 from __future__ import annotations
 
+from typing import Any, Dict, List, Optional
+
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 from marketmind import config
@@ -21,6 +24,13 @@ def _diagnosis(state, journal, coverage) -> None:
     result = state.algo_last_result or {}
     if not state.algo_running or result.get("submitted", 0) > 0:
         return
+    if result.get("waiting") == "validation":
+        theme.callout(
+            "Trade propositions are waiting for <b>Approve</b> or <b>Reject</b> "
+            "below — nothing is sent to IBKR paper until you validate.",
+            tone="info", caption="Awaiting validation",
+        )
+        return
     missing_debt = sum(1 for row in coverage if not row.get("fundamentals"))
     stale = sum(1 for row in coverage if row["status"] != "ready")
     parts = []
@@ -34,7 +44,7 @@ def _diagnosis(state, journal, coverage) -> None:
                      "say buy — sync on Strategies so the history can lengthen")
     elif result.get("decided") is False:
         return
-    elif result.get("signals", 0) == 0:
+    elif result.get("signals", 0) == 0 and result.get("proposed", 0) == 0:
         parts.append("the live rule did not say buy on the last completed session")
     if missing_debt and result.get("signals", 0) > 0:
         parts.append(f"<b>{missing_debt}</b> instruments have no debt ratio — "
@@ -42,8 +52,8 @@ def _diagnosis(state, journal, coverage) -> None:
                      "on Strategies")
     blocked = int(result.get("blocked") or 0)
     if blocked:
-        parts.append(f"<b>{blocked}</b> ideas were refused by the impact screen "
-                     "this cycle and were not sent")
+        parts.append(f"<b>{blocked}</b> ideas were flagged by the impact screen "
+                     "this cycle (shown on each proposition)")
     if parts:
         theme.callout(
             "Nothing was sent this cycle because " + "; ".join(parts) + ".",
@@ -51,23 +61,241 @@ def _diagnosis(state, journal, coverage) -> None:
         )
 
 
+def _allocation_figure(
+    holdings: List[Dict[str, Any]],
+    *,
+    cash: Optional[float] = None,
+    currency: str = "USD",
+) -> go.Figure:
+    """Interactive per-stock allocation (hover/click → name, qty, value)."""
+    labels: List[str] = []
+    values: List[float] = []
+    custom: List[List[Any]] = []
+    colors: List[str] = []
+    palette = [
+        theme.EQUITY, "#0F766E", "#155E75", "#1D4ED8", "#0369A1",
+        "#4338CA", "#6D28D9", "#0E7490", "#047857", "#1E40AF",
+    ]
+    for i, row in enumerate(holdings):
+        symbol = str(row.get("symbol") or "?")
+        qty = float(row.get("position") or row.get("quantity") or 0.0)
+        value = float(row.get("market_value") or 0.0)
+        if value <= 0 and qty <= 0:
+            continue
+        labels.append(symbol)
+        values.append(max(value, 0.0) or abs(qty))
+        custom.append([symbol, qty, value])
+        colors.append(palette[i % len(palette)])
+    if cash is not None and cash > 0:
+        labels.append("Cash")
+        values.append(float(cash))
+        custom.append(["Cash", 0.0, float(cash)])
+        colors.append(theme.CASH)
+
+    fig = go.Figure(
+        data=[go.Pie(
+            labels=labels,
+            values=values,
+            hole=0.58,
+            sort=False,
+            marker=dict(colors=colors, line=dict(color=theme.SURFACE, width=3)),
+            textinfo="label+percent",
+            textfont=dict(size=12, color="#FFFFFF"),
+            customdata=custom,
+            hovertemplate=(
+                "<b>%{customdata[0]}</b><br>"
+                "Qty: %{customdata[1]:,.0f}<br>"
+                "Value: " + theme.symbol(currency)
+                + "%{customdata[2]:,.2f}<br>"
+                "Share: %{percent}"
+                "<extra></extra>"
+            ),
+        )]
+    )
+    total = sum(values)
+    theme.style_figure(fig, height=320)
+    fig.update_layout(
+        showlegend=False,
+        xaxis=dict(visible=False), yaxis=dict(visible=False),
+        clickmode="event+select",
+        annotations=[dict(
+            text=(
+                f"<b>{theme.money(total, currency)}</b>"
+                f"<br><span style='font-size:11px'>Holdings</span>"
+            ),
+            x=0.5, y=0.5, showarrow=False,
+            font=dict(size=16, color=theme.INK),
+        )],
+    )
+    return fig
+
+
+def _holdings_from_journal(journal) -> List[Dict[str, Any]]:
+    """Fallback positions when the algo is stopped: open journal trades."""
+    rows = []
+    for trade in journal.open_trades():
+        qty = float(trade.get("quantity") or 0.0)
+        px = float(trade.get("entry_price") or trade.get("reference_price") or 0.0)
+        rows.append({
+            "symbol": trade["symbol"],
+            "position": qty,
+            "market_value": qty * px,
+        })
+    return rows
+
+
+def _render_propositions(state, journal, currency: str) -> None:
+    runner = state.algo_runner
+    pending = []
+    if runner is not None and state.algo_running:
+        try:
+            pending = runner.pending_propositions()
+        except Exception:  # noqa: BLE001
+            pending = journal.pending_propositions()
+    else:
+        pending = journal.pending_propositions()
+
+    theme.section(
+        "Trade propositions",
+        "Approve sends the paper bracket; Reject journals a note and skips IB",
+    )
+    if not pending:
+        theme.empty(
+            "No pending propositions",
+            "After Start Algo, sized entry ideas with reasons appear here "
+            "once per session for validation.",
+        )
+        return
+
+    if state.algo_running and runner is not None:
+        if st.button("Approve all eligible", key="approve_all_props",
+                     type="secondary"):
+            with st.spinner("Submitting approved brackets…"):
+                runner.approve_all_propositions()
+            st.rerun()
+
+    for prop in pending:
+        pid = int(prop["id"])
+        symbol = prop["symbol"]
+        qty = float(prop["quantity"])
+        entry = float(prop["entry_ref"])
+        stop = float(prop["stop_price"])
+        target = prop.get("target_price")
+        rank = int(prop.get("rank") or 0)
+        ok = bool(prop.get("compliance_ok"))
+        reason = prop.get("rationale") or ""
+        ethics = prop.get("compliance_note") or ""
+        header = (
+            f"**#{rank} {symbol}** · {qty:.0f} sh · "
+            f"ref {theme.money(entry, currency)} · "
+            f"stop {theme.money(stop, currency)}"
+        )
+        if target:
+            header += f" · TP {theme.money(float(target), currency)}"
+        st.markdown(header)
+        st.caption(reason)
+        if not ok:
+            st.warning(ethics or "Impact screen would block this buy.")
+        c1, c2, _ = st.columns([1, 1, 4])
+        can_act = bool(state.algo_running and runner is not None)
+        if c1.button("Approve", key=f"approve_prop_{pid}",
+                     type="primary", disabled=not can_act or not ok):
+            with st.spinner(f"Submitting {symbol}…"):
+                result = runner.approve_proposition(pid)
+            if result.get("ok"):
+                st.success(f"Submitted {symbol}")
+            else:
+                st.error(result.get("error") or result.get("status") or "failed")
+            st.rerun()
+        if c2.button("Reject", key=f"reject_prop_{pid}",
+                     type="secondary", disabled=not can_act):
+            runner.reject_proposition(pid)
+            st.rerun()
+
+
+def _render_allocation(state, journal, currency: str) -> None:
+    theme.section(
+        "Allocation by stock",
+        "Hover or click a slice for name, quantity, and market value",
+    )
+    holdings: List[Dict[str, Any]] = []
+    cash: Optional[float] = None
+    if state.algo_running and state.algo_runner is not None:
+        try:
+            holdings = [
+                p for p in state.algo_runner.adapter.get_positions()
+                if float(p.get("position") or 0) > 0
+            ]
+            snap = state.algo_runner.adapter.get_account_snapshot()
+            cash = max(
+                0.0,
+                float(snap.net_liquidation or 0.0)
+                - float(snap.gross_position_value or 0.0),
+            )
+            currency = snap.currency or currency
+        except Exception as exc:  # noqa: BLE001
+            st.caption(f"Could not read live positions for the chart: {exc}")
+            holdings = _holdings_from_journal(journal)
+    else:
+        holdings = _holdings_from_journal(journal)
+        split = journal.split()
+        if split is not None:
+            cash = split.cash
+
+    if not holdings and not (cash and cash > 0):
+        theme.empty(
+            "No holdings to chart",
+            "Open long positions appear here as an interactive allocation.",
+        )
+        return
+
+    fig = _allocation_figure(holdings, cash=cash, currency=currency)
+    event = st.plotly_chart(
+        fig, width="stretch", config={"displayModeBar": False},
+        on_select="rerun", key="trading_allocation_chart",
+        selection_mode="points",
+    )
+    selected = None
+    try:
+        selection = getattr(event, "selection", None)
+        points = getattr(selection, "points", None) if selection is not None else None
+        if points is None and isinstance(selection, dict):
+            points = selection.get("points")
+        if points:
+            point = points[0]
+            cd = point.get("customdata") if isinstance(point, dict) else None
+            if cd is None and hasattr(point, "get"):
+                cd = point.get("customdata")
+            if cd:
+                selected = cd
+    except Exception:  # noqa: BLE001
+        selected = None
+    if selected:
+        name, qty, value = selected[0], float(selected[1]), float(selected[2])
+        st.info(
+            f"**{name}** — qty {qty:,.0f}, value {theme.money(value, currency)}"
+        )
+
+
 def render(store=None) -> None:
     theme.page_header(
         "Execution",
         "Trading",
-        "Start opens the paper session, reads capital from the account, and "
-        "only then runs the loop. Each entry is a buy with a stop that "
-        "trails the stock's own daily range. There is no fixed take-profit.",
+        "Start opens the paper session, gap-fills prices for the investable "
+        "universe, proposes ranked entries for your Approve/Reject, then "
+        "sends only validated paper brackets. Exits and trailing stops stay "
+        "automated.",
     )
 
     state = sync_status(get_state())
     journal = get_journal()
     coverage = get_market().coverage()
     result = state.algo_last_result or {}
+    baseline = journal.baseline()
+    currency = baseline.currency if baseline else "EUR"
 
     # --- control panel -------------------------------------------------------
     running = state.algo_running
-    # Clickable action = primary; inactive Start/Stop = greyed disabled.
     start_type = "secondary" if running else "primary"
     stop_type = "primary" if running else "secondary"
 
@@ -76,7 +304,7 @@ def render(store=None) -> None:
         b1, b2 = st.columns(2)
         if b1.button("Start Algo", disabled=running,
                      type=start_type, width="stretch", key="start_algo"):
-            with st.spinner("Connect → read capital → start trading…"):
+            with st.spinner("Connect → read capital → gap-fill → propose…"):
                 start_algo()
             st.rerun()
         if b2.button("Stop Algo", disabled=not running,
@@ -107,24 +335,27 @@ def render(store=None) -> None:
         theme.card("Cycles completed", f"{state.cycle_count}",
                    (state.last_cycle_at or "—")[:19].replace("T", " ")),
         theme.card("Universe", f"{result.get('universe', len(coverage))}",
-                   "active tickers evaluated"),
-        theme.card("Ready strategies", f"{result.get('strategies_ready', '—')}",
-                   "given the stored data"),
+                   "investable tickers"),
+        theme.card("Proposed", f"{result.get('proposed', 0)}",
+                   "awaiting validation",
+                   tone="blue" if result.get("proposed") else "default"),
         theme.card("Brackets submitted", f"{result.get('submitted', 0)}",
-                   "last cycle", tone="blue" if result.get("submitted") else "default"),
+                   "after Approve",
+                   tone="blue" if result.get("submitted") else "default"),
     ])
 
     if state.algo_running:
         theme.callout(
             f"Every {config.POLL_INTERVAL:.0f}s the account is read and fills "
-            "are checked. Once per session, on the last completed day: "
-            "12-month momentum, then the impact screen, then a buy sized so "
-            f"the stop risks <b>{config.RISK_FRACTION:.1%}</b> of the account. "
-            f"The stop is <b>{config.ATR_MULTIPLE:.0f}×</b> the 20-day range "
-            "and only moves up.",
+            "are checked. Once per session: gap-fill bars, rank m12 (or "
+            "per-stock) entries by strength / risk budget, then wait for "
+            f"Approve. Stop risks <b>{config.RISK_FRACTION:.1%}</b> of the "
+            f"account; trailing stop is <b>{config.ATR_MULTIPLE:.0f}×</b> ATR.",
             tone="info", caption="Current cycle",
         )
     _diagnosis(state, journal, coverage)
+
+    _render_propositions(state, journal, currency)
 
     # --- open orders / positions --------------------------------------------
     if state.algo_running and state.algo_runner is not None:
@@ -134,6 +365,7 @@ def render(store=None) -> None:
             positions = state.algo_runner.adapter.get_positions()
         except Exception as exc:  # noqa: BLE001
             st.caption(f"Could not read live orders: {exc}")
+            orders, positions = [], []
         else:
             left, right = st.columns(2)
             with left:
@@ -142,7 +374,8 @@ def render(store=None) -> None:
                     st.dataframe(pd.DataFrame(orders), width="stretch",
                                  hide_index=True)
                 else:
-                    theme.empty("No resting orders", "Brackets appear here once sent.")
+                    theme.empty("No resting orders",
+                                "Brackets appear here once approved.")
             with right:
                 st.markdown("**Open long positions**")
                 if positions:
@@ -150,11 +383,10 @@ def render(store=None) -> None:
                                  hide_index=True)
                 else:
                     theme.empty("Flat", "No open long positions.")
+        _render_allocation(state, journal, currency)
     else:
         theme.section("Last bracket orders", "From the journal")
         orders = journal.orders(limit=10)
-        baseline = journal.baseline()
-        currency = baseline.currency if baseline else "EUR"
         if orders:
             st.dataframe(pd.DataFrame([{
                 "When (UTC)": o["timestamp_utc"][:19].replace("T", " "),
@@ -163,16 +395,19 @@ def render(store=None) -> None:
                 "Stop": theme.money_or_dash(o["stop_loss_price"], currency),
             } for o in orders]), width="stretch", hide_index=True)
         else:
-            theme.empty("No orders sent yet",
-                        "The journal records submissions, compliance blocks and errors.")
+            theme.empty(
+                "No orders sent yet",
+                "The journal records submissions, compliance blocks and errors.",
+            )
+        _render_allocation(state, journal, currency)
 
     with st.expander("How this session works"):
         st.markdown(
             f"Gateway **{config.IBKR_HOST}:{config.IBKR_PORT}** (paper), "
-            f"client id **{config.IBKR_CLIENT_ID}**. Market data is delayed "
-            f"(type {config.MARKET_DATA_TYPE}). Capital is read from "
-            "NetLiquidation, never typed in. Start tears down any previous "
-            "run, connects, writes the journal, then starts the trading "
-            "thread. Each entry is a parent BUY plus a GTC stop. The stop "
-            "trails up. Stopping the algo leaves that stop resting at IBKR."
+            f"client id **{config.IBKR_CLIENT_ID}**. Investable universe = "
+            f"enabled files under **`{config.STOCKS_DIR}/`**. Market data is "
+            f"delayed (type {config.MARKET_DATA_TYPE}). Capital is read from "
+            "NetLiquidation. Start gap-fills bars since each symbol's last "
+            "stored day, proposes ranked entries, and only submits after "
+            "Approve. Exits and trailing stops stay automated."
         )

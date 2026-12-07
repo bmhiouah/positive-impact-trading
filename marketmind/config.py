@@ -34,22 +34,22 @@ RISK_FRACTION = 0.005          # of net liquidation, per trade
 MAX_POSITION_FRACTION = 0.20   # notional cap, so a tiny stop cannot buy the book
 
 # --- Universe and market data ----------------------------------------------
-# Seed only. The live universe is stored in the `instruments` table and can be
-# extended from the cockpit's Data page, so no code change is needed to add a
-# stock. Everything downstream (ingestion, coverage, strategies, the runner)
-# reads the universe from that one table.
+# Seed only for a brand-new instruments table. When STOCKS_DIR has enabled
+# JSON specs, those tickers ARE the investable universe for the live runner
+# (and for Start Algo sync). The instruments table stays the bar/coverage
+# store and Data Lab meta; ethics/exclusions.json remains the order-time gate.
 #
-# File-driven pipeline (aspirational → scaffolded): per-ticker JSON under
-# STOCKS_DIR and the shared ethics filter at ETHICS_FILTER_PATH. The paper
-# runner still uses `instruments` today; specs feed backtests / eligibility.
+# Add/remove impact names by editing/enabling files under stocks/ — no second
+# CMS. Currency/exchange are required for non-USD listings.
 DEFAULT_UNIVERSE = (
     "AAPL", "MSFT", "NVDA", "TSLA", "JPM", "SPUS", "HLAL",
 )
 STOCKS_DIR = "stocks"
 ETHICS_FILTER_PATH = "ethics/exclusions.json"
-HISTORY_DURATION = "5 Y"  # 12-1 momentum needs a year, and a check needs more
+HISTORY_DURATION = "5 Y"  # cold start / empty store; gap-fill uses shorter windows
 HISTORY_BAR_SIZE = "1 day"
 MIN_BARS_FOR_SIGNALS = MOMENTUM_FORMATION + 1
 BACKTEST_SESSIONS = 126   # ~6 months of daily bars for fee-aware study path
 DATA_STALE_HOURS = 36      # coverage older than this is "partial", not "ready"
 DATA_SYNC_COOLDOWN = 3600  # seconds between automatic refreshes by the runner
+GAP_FILL_BUFFER_DAYS = 5   # calendar days beyond last_bar → today for IB history

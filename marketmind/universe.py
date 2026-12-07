@@ -1,9 +1,10 @@
-"""The one instrument universe, shared by ingestion, strategies and the runner.
+"""Instrument universe for bars/coverage, plus file-driven investable set.
 
-Scalability rule: no component owns a hardcoded list of tickers. ``config``
-only seeds the initial universe; from then on the ``instruments`` table is the
-single source of truth, and the cockpit can add or deactivate symbols at
-runtime. Adding a stock never requires a code change.
+``instruments`` stores metadata and bar coverage; the cockpit Data Lab can
+add or deactivate rows there. When enabled ``stocks/*.json`` specs exist,
+those tickers are the **investable** set the live runner trades — cockpit
+tickers alone never become trade targets while specs are present. Ethics
+(sector / debt) stays an order-time gate, not universe membership.
 """
 
 from __future__ import annotations
@@ -167,9 +168,9 @@ class Universe:
     def ensure_from_specs(self, specs) -> List[str]:
         """Add/activate tickers from file-driven stock specs; stamp currency.
 
-        Returns the enabled ticker list. Does not deactivate cockpit-added
-        names that are absent from the folder — the runner chooses which
-        set to trade separately.
+        Returns the enabled ticker list (the investable universe). Does not
+        deactivate cockpit-added names absent from the folder — those stay
+        for coverage/meta only; the runner trades enabled specs when present.
         """
         enabled: List[str] = []
         for spec in specs:

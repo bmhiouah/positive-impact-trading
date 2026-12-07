@@ -72,6 +72,10 @@ class ImpactExecutionEngine:
         self._auto_submit = auto_submit
         self._decisions: list[ExecutionDecision] = []
 
+    def preview(self, order_intent: OrderIntent) -> ComplianceVerdict:
+        """Run the compliance gate without routing — for proposition UI."""
+        return self._validator.validate(order_intent)
+
     def submit(self, order_intent: OrderIntent) -> ExecutionDecision:
         """Validate and (optionally) submit an order intent.
 
