@@ -200,19 +200,16 @@ def _open_position_row(
     symbol: str,
     quantity: float,
     avg_cost: Optional[float],
-    value: Optional[float],
     take_profit: Optional[float],
     stop_loss: Optional[float],
     currency: str,
 ) -> Dict[str, str]:
-    """One Open positions table row with the full column set."""
+    """One Open positions table row — same columns running or stopped."""
     cost_basis = (
         quantity * avg_cost
         if avg_cost is not None and quantity > 0
         else None
     )
-    # Prefer a live mark when present; otherwise show cost basis as Value.
-    display_value = value if value is not None else cost_basis
     potential_win = None
     potential_loss = None
     if avg_cost is not None and quantity > 0:
@@ -220,10 +217,11 @@ def _open_position_row(
             potential_win = (take_profit - avg_cost) * quantity
         if stop_loss is not None:
             potential_loss = (avg_cost - stop_loss) * quantity
+    # Value and Market value both use qty×avg cost so running/stopped match.
     return {
         "Symbol": symbol,
         "Quantity": f"{quantity:,.0f}",
-        "Value": theme.money_or_dash(display_value, currency),
+        "Value": theme.money_or_dash(cost_basis, currency),
         "Avg cost": theme.money_or_dash(avg_cost, currency),
         "Market value": theme.money_or_dash(cost_basis, currency),
         "TP": theme.money_or_dash(take_profit, currency),
@@ -239,50 +237,64 @@ def open_position_rows(
     *,
     currency: str = "USD",
 ) -> List[Dict[str, str]]:
-    """Display rows for Open positions with the full column set.
+    """Open positions table — identical columns/formulas running or stopped.
 
     Columns: Symbol, Quantity, Value, Avg cost, Market value (qty×avg cost),
     TP, SL, Potential win (if TP hit), Potential loss (if SL hit).
 
-    Prefer live IBKR longs when the feed has any; an empty live list falls
-    back to journal open brackets so Start Algo cannot blank the table.
-    Take-profit / stop-loss prices come from the journal (what was set when
-    the bracket was submitted), not from IBKR position payloads.
+    One code path always: journal open brackets define the rows and TP/SL.
+    When live IBKR longs exist for a symbol, qty and avg cost overlay the
+    journal figures. Live-only longs (no journal row) still appear with the
+    same columns. Empty live after Start Algo does not wipe journal rows.
     """
+    live_by_symbol = {
+        str(pos.get("symbol") or "?"): pos
+        for pos in _live_longs(live_positions)
+    }
     brackets = _bracket_by_symbol(journal)
     rows: List[Dict[str, str]] = []
-    live_longs = _live_longs(live_positions)
-    if live_positions is not None and live_longs:
-        for pos in live_longs:
-            qty = float(pos.get("position") or 0.0)
-            symbol = str(pos.get("symbol") or "?")
-            br = brackets.get(symbol, {})
-            rows.append(_open_position_row(
-                symbol=symbol,
-                quantity=qty,
-                avg_cost=_as_float(pos.get("avg_cost")),
-                value=_as_float(pos.get("market_value")),
-                take_profit=_as_float(br.get("take_profit_price")),
-                stop_loss=_as_float(br.get("stop_loss_price")),
-                currency=currency,
-            ))
-        return rows
+    seen: set[str] = set()
 
     for trade in journal.open_trades():
-        qty = float(trade.get("quantity") or 0.0)
-        if qty <= 0:
+        qty_journal = float(trade.get("quantity") or 0.0)
+        if qty_journal <= 0:
             continue
+        symbol = str(trade["symbol"])
+        seen.add(symbol)
         entry = trade.get("entry_price")
         if entry is None:
             entry = trade.get("reference_price")
-        avg = _as_float(entry)
+        live = live_by_symbol.get(symbol)
+        if live is not None:
+            qty = float(live.get("position") or qty_journal)
+            avg = _as_float(live.get("avg_cost"))
+            if avg is None:
+                avg = _as_float(entry)
+        else:
+            qty = qty_journal
+            avg = _as_float(entry)
         rows.append(_open_position_row(
-            symbol=str(trade["symbol"]),
+            symbol=symbol,
             quantity=qty,
             avg_cost=avg,
-            value=(qty * avg) if avg is not None else None,
             take_profit=_as_float(trade.get("take_profit_price")),
             stop_loss=_as_float(trade.get("stop_loss_price")),
+            currency=currency,
+        ))
+
+    for symbol, pos in live_by_symbol.items():
+        if symbol in seen:
+            continue
+        qty = float(pos.get("position") or 0.0)
+        if qty <= 0:
+            continue
+        br = brackets.get(symbol, {})
+        rows.append(_open_position_row(
+            symbol=symbol,
+            quantity=qty,
+            avg_cost=_as_float(pos.get("avg_cost")),
+            take_profit=_as_float(br.get("take_profit_price")),
+            stop_loss=_as_float(br.get("stop_loss_price")),
             currency=currency,
         ))
     return rows

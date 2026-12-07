@@ -127,16 +127,16 @@ def render(store=None) -> None:
 
     theme.section(
         "📂  Open positions",
-        "Symbol, quantity, value, avg cost, market value (qty×avg cost), "
-        "TP, SL, and potential win/loss if brackets hit",
+        "Same columns running or stopped — symbol, quantity, value, avg cost, "
+        "market value (qty×avg cost), TP, SL, potential win/loss",
     )
     if position_rows:
         st.dataframe(pd.DataFrame(position_rows), width="stretch",
                      hide_index=True)
         if not state.algo_running:
             st.caption(
-                "Algo is stopped. Rows come from open journal brackets; "
-                "resting TP/SL orders stay at IBKR."
+                "Algo is stopped. Same table as while running; resting TP/SL "
+                "orders stay at IBKR."
             )
     else:
         theme.empty("Flat", "No open long position.")

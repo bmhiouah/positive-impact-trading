@@ -230,10 +230,10 @@ async def _receive_data(ib: IB, symbol: str) -> None:
 
 
 async def _bracket_round_trip(ib: IB, symbol: str) -> None:
-    """Place an unfillable buy plus its stop, then cancel both legs.
+    """Place an unfillable buy plus TP+SL sells, then cancel all three legs.
 
     The entry limit sits 50% below the reference price, so it rests and never
-    fills. The stop sits further below. No position is opened.
+    fills. TP and stop sit away from the market. No position is opened.
     """
     from marketmind.broker.ib_adapter import build_protected_entry
 
@@ -252,8 +252,9 @@ async def _bracket_round_trip(ib: IB, symbol: str) -> None:
 
     entry_price = round(max(0.01, reference * 0.50), 2)
     sl_price = round(max(0.01, reference * 0.40), 2)
-    parent, stop_loss, _target = build_protected_entry(
-        ib, "BUY", 1, entry_price, sl_price,
+    tp_price = round(max(entry_price + 0.01, reference * 0.60), 2)
+    parent, stop_loss, target = build_protected_entry(
+        ib, "BUY", 1, entry_price, sl_price, target_price=tp_price,
     )
 
     errors: list[tuple[int, str]] = []
@@ -264,10 +265,11 @@ async def _bracket_round_trip(ib: IB, symbol: str) -> None:
     ib.errorEvent += on_error
     trades = []
     try:
-        for leg in (parent, stop_loss):
+        for leg in (parent, target, stop_loss):
             trades.append(ib.placeOrder(contract, leg))
         _ok(f"ENTRY SENT: id={parent.orderId} BUY 1 {symbol} "
-            f"LMT {entry_price} · stop {sl_price} (id={stop_loss.orderId}) "
+            f"LMT {entry_price} · TP {tp_price} (id={target.orderId}) "
+            f"· stop {sl_price} (id={stop_loss.orderId}) "
             f"· ref={reference:.2f}")
 
         accepted = {"Submitted", "PreSubmitted", "Filled"}
@@ -293,7 +295,7 @@ async def _bracket_round_trip(ib: IB, symbol: str) -> None:
             await asyncio.sleep(0.2)
             if all(t.isDone() for t in trades):
                 break
-        _ok(f"ENTRY CANCELLED: {sum(t.isDone() for t in trades)}/2 legs done")
+        _ok(f"ENTRY CANCELLED: {sum(t.isDone() for t in trades)}/3 legs done")
         ib.errorEvent -= on_error
 
 

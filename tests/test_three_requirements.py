@@ -215,6 +215,10 @@ def test_decide_proposes_without_submit(tmp_path, monkeypatch):
     assert pending[0]["quantity"] >= 1
     assert pending[0]["rationale"]
     assert pending[0]["rank"] == 1
+    # Spec has no fixed TP — default +pct still fills target so every buy
+    # can submit a full TP+SL bracket.
+    assert pending[0]["target_price"] is not None
+    assert float(pending[0]["target_price"]) > float(pending[0]["entry_ref"])
     runner._store.close()
 
 
@@ -247,8 +251,8 @@ def test_approve_proposition_submits_bracket(tmp_path, monkeypatch):
         "entry_type": "MKT",
         "entry_price": None,
         "reference_price": 119.0,
-        "take_profit_order_id": None,
-        "take_profit_price": None,
+        "take_profit_order_id": 44,
+        "take_profit_price": round(119.0 * 1.05, 2),
         "stop_loss_order_id": 43,
         "stop_loss_price": 110.0,
         "status": "Submitted",
@@ -262,6 +266,10 @@ def test_approve_proposition_submits_bracket(tmp_path, monkeypatch):
     assert out["ok"] is True
     assert out["status"] == "submitted"
     runner._adapter.submit_order.assert_called_once()
+    intent = runner._adapter.submit_order.call_args.args[0]
+    assert intent.stop_price is not None
+    assert intent.target_price is not None
+    assert float(intent.target_price) > float(prop["entry_ref"])
     assert runner.pending_propositions() == []
     runner._store.close()
 
@@ -422,7 +430,7 @@ def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
 
 
 def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
-    """Running-algo path: live qty/value, TP/SL and PnL from journal."""
+    """Running path: live qty/avg overlay; Value = Market value = qty×avg."""
     from marketmind.cockpit.tabs.trading import open_position_rows
     from marketmind.data import DataStore
     from marketmind.journal import PaperJournal
@@ -446,13 +454,40 @@ def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
     assert list(rows[0]) == list(_OPEN_POSITION_COLUMNS)
     assert rows[0]["Symbol"] == "MSFT"
     assert rows[0]["Quantity"] == "5"
-    assert rows[0]["Value"] == "$2,050.00"
+    assert rows[0]["Value"] == "$2,005.00"
     assert rows[0]["Avg cost"] == "$401.00"
     assert rows[0]["Market value"] == "$2,005.00"
     assert rows[0]["TP"] == "$420.00"
     assert rows[0]["SL"] == "$380.00"
     assert rows[0]["Potential win"] == "$95.00"
     assert rows[0]["Potential loss"] == "$105.00"
+
+
+def test_open_position_rows_identical_running_vs_stopped(tmp_path):
+    """Same columns and values when live qty/avg match the journal entry."""
+    from marketmind.cockpit.tabs.trading import open_position_rows
+    from marketmind.data import DataStore
+    from marketmind.journal import PaperJournal
+
+    store = DataStore(tmp_path / "identical.db")
+    journal = PaperJournal(store)
+    journal.record_bracket(
+        symbol="AAPL", side="BUY", quantity=10.0,
+        entry_order_id=50, entry_type="MKT", entry_price=100.0,
+        reference_price=100.0, take_profit_order_id=51,
+        take_profit_price=105.0, stop_loss_order_id=52,
+        stop_loss_price=97.0, status="Submitted",
+    )
+    stopped = open_position_rows(journal, None, currency="USD")
+    running = open_position_rows(
+        journal,
+        [{"symbol": "AAPL", "position": 10.0, "avg_cost": 100.0,
+          "market_value": 1010.0}],
+        currency="USD",
+    )
+    store.close()
+    assert list(stopped[0]) == list(running[0]) == list(_OPEN_POSITION_COLUMNS)
+    assert stopped[0] == running[0]
 
 
 def test_open_position_rows_empty_live_falls_back_to_journal(tmp_path):
