@@ -186,6 +186,9 @@ def test_bracket_orders_are_logged_with_tp_and_sl(journal) -> None:
     assert journal.latest()["orders_count"] == 1
     assert row["outcome"] == "open"
     assert row["exit_price"] is None
+    open_row = journal.open_trades()[0]
+    assert open_row["take_profit_price"] == 105.0
+    assert open_row["stop_loss_price"] == 97.0
 
 
 def test_blocked_orders_are_kept_but_not_trades(journal) -> None:
@@ -247,7 +250,10 @@ def test_trailed_stop_and_momentum_exit_are_recorded(journal) -> None:
         stop_loss_price=92.0, status="Submitted",
     )
     journal.set_stop("NVDA", 96.5)
-    assert journal.open_trades()[0]["stop_loss_price"] == pytest.approx(96.5)
+    open_row = journal.open_trades()[0]
+    assert open_row["stop_loss_price"] == pytest.approx(96.5)
+    assert "take_profit_price" in open_row
+    assert open_row["take_profit_price"] is None
     journal.attach_exit_order("NVDA", 40)
     assert journal.settle([{"order_id": 40, "price": 110.0}]) == 1
     row = journal.trades()[0]

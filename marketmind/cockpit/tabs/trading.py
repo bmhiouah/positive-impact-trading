@@ -144,6 +144,67 @@ def _holdings_from_journal(journal) -> List[Dict[str, Any]]:
     return rows
 
 
+def _bracket_by_symbol(journal) -> Dict[str, Dict[str, Any]]:
+    """Latest open journal bracket per symbol (TP/SL set at order time)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for trade in journal.open_trades():
+        out[str(trade["symbol"])] = trade
+    return out
+
+
+def open_position_rows(
+    journal,
+    live_positions: Optional[List[Dict[str, Any]]] = None,
+    *,
+    currency: str = "USD",
+) -> List[Dict[str, str]]:
+    """Display rows for Open positions, always including order-time TP/SL.
+
+    Prefer live IBKR longs when provided; otherwise journal open brackets.
+    Take-profit / stop-loss prices come from the journal (what was set when
+    the bracket was submitted), not from IBKR position payloads.
+    """
+    brackets = _bracket_by_symbol(journal)
+    rows: List[Dict[str, str]] = []
+    if live_positions is not None:
+        for pos in live_positions:
+            qty = float(pos.get("position") or 0.0)
+            if qty <= 0:
+                continue
+            symbol = str(pos.get("symbol") or "?")
+            br = brackets.get(symbol, {})
+            rows.append({
+                "Symbol": symbol,
+                "Qty": f"{qty:,.0f}",
+                "Avg cost": theme.money_or_dash(pos.get("avg_cost"), currency),
+                "Market value": theme.money_or_dash(
+                    pos.get("market_value"), currency),
+                "Take profit": theme.money_or_dash(
+                    br.get("take_profit_price"), currency),
+                "Stop loss": theme.money_or_dash(
+                    br.get("stop_loss_price"), currency),
+            })
+        return rows
+
+    for trade in journal.open_trades():
+        qty = float(trade.get("quantity") or 0.0)
+        if qty <= 0:
+            continue
+        entry = trade.get("entry_price")
+        if entry is None:
+            entry = trade.get("reference_price")
+        rows.append({
+            "Symbol": str(trade["symbol"]),
+            "Qty": f"{qty:,.0f}",
+            "Entry": theme.money_or_dash(entry, currency),
+            "Take profit": theme.money_or_dash(
+                trade.get("take_profit_price"), currency),
+            "Stop loss": theme.money_or_dash(
+                trade.get("stop_loss_price"), currency),
+        })
+    return rows
+
+
 def _render_propositions(state, journal, currency: str) -> None:
     runner = state.algo_runner
     pending = []
@@ -358,33 +419,49 @@ def render(store=None) -> None:
     _render_propositions(state, journal, currency)
 
     # --- open orders / positions --------------------------------------------
+    # Open positions always render (live IBKR while running, else journal),
+    # with TP/SL from the bracket that was submitted at order time.
+    live_positions = None
+    resting = []
     if state.algo_running and state.algo_runner is not None:
         theme.section("Live at IBKR", "Read through the open session")
         try:
-            orders = state.algo_runner.adapter.get_open_orders()
-            positions = state.algo_runner.adapter.get_positions()
+            resting = state.algo_runner.adapter.get_open_orders() or []
+            live_positions = state.algo_runner.adapter.get_positions() or []
         except Exception as exc:  # noqa: BLE001
             st.caption(f"Could not read live orders: {exc}")
-            orders, positions = [], []
-        else:
-            left, right = st.columns(2)
-            with left:
-                st.markdown("**Resting orders**")
-                if orders:
-                    st.dataframe(pd.DataFrame(orders), width="stretch",
-                                 hide_index=True)
-                else:
-                    theme.empty("No resting orders",
-                                "Brackets appear here once approved.")
-            with right:
-                st.markdown("**Open long positions**")
-                if positions:
-                    st.dataframe(pd.DataFrame(positions), width="stretch",
-                                 hide_index=True)
-                else:
-                    theme.empty("Flat", "No open long positions.")
-        _render_allocation(state, journal, currency)
+            resting, live_positions = [], None
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**Resting orders**")
+            if resting:
+                st.dataframe(pd.DataFrame(resting), width="stretch",
+                             hide_index=True)
+            else:
+                theme.empty("No resting orders",
+                            "Brackets appear here once approved.")
+        with right:
+            st.markdown("**Open long positions**")
+            rows = open_position_rows(
+                journal, live_positions, currency=currency)
+            if rows:
+                st.dataframe(pd.DataFrame(rows), width="stretch",
+                             hide_index=True)
+            else:
+                theme.empty("Flat", "No open long positions.")
     else:
+        theme.section(
+            "Open positions",
+            "Journal open brackets with take profit and stop set at order time",
+        )
+        rows = open_position_rows(journal, None, currency=currency)
+        if rows:
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+            st.caption(
+                "Algo is stopped. Resting TP/SL orders stay at IBKR."
+            )
+        else:
+            theme.empty("Flat", "No open long position.")
         theme.section("Last bracket orders", "From the journal")
         orders = journal.orders(limit=10)
         if orders:
@@ -392,6 +469,8 @@ def render(store=None) -> None:
                 "When (UTC)": o["timestamp_utc"][:19].replace("T", " "),
                 "Symbol": o["symbol"], "Status": str(o["status"] or "").title(),
                 "Reference": theme.money_or_dash(o["reference_price"], currency),
+                "Take profit": theme.money_or_dash(
+                    o["take_profit_price"], currency),
                 "Stop": theme.money_or_dash(o["stop_loss_price"], currency),
             } for o in orders]), width="stretch", hide_index=True)
         else:
@@ -399,7 +478,7 @@ def render(store=None) -> None:
                 "No orders sent yet",
                 "The journal records submissions, compliance blocks and errors.",
             )
-        _render_allocation(state, journal, currency)
+    _render_allocation(state, journal, currency)
 
     with st.expander("How this session works"):
         st.markdown(
