@@ -290,8 +290,13 @@ def _open_position_row(
     take_profit: Optional[float],
     stop_loss: Optional[float],
     currency: str,
+    include_unrealized_pnl: bool = False,
 ) -> Dict[str, str]:
-    """One Open positions table row — same columns running or stopped."""
+    """One Open positions table row.
+
+    Unrealized P&L is included only while the algo is running — when stopped
+    the column is omitted entirely (not zeroed).
+    """
     cost_basis = (
         quantity * avg_cost
         if avg_cost is not None and quantity > 0
@@ -302,13 +307,6 @@ def _open_position_row(
         if mark_price is not None and quantity > 0
         else None
     )
-    unrealized = None
-    if (
-        avg_cost is not None
-        and mark_price is not None
-        and quantity > 0
-    ):
-        unrealized = (mark_price - avg_cost) * quantity
     potential_win = None
     potential_loss = None
     if avg_cost is not None and quantity > 0:
@@ -316,18 +314,27 @@ def _open_position_row(
             potential_win = (take_profit - avg_cost) * quantity
         if stop_loss is not None:
             potential_loss = (avg_cost - stop_loss) * quantity
-    return {
+    row: Dict[str, str] = {
         "Symbol": symbol,
         "Quantity": f"{quantity:,.0f}",
         "Value": theme.money_or_dash(cost_basis, currency),
         "Avg cost": theme.money_or_dash(avg_cost, currency),
         "Market value": theme.money_or_dash(market_value, currency),
-        "Unrealized P&L": _money_signed_or_dash(unrealized, currency),
-        "TP": theme.money_or_dash(take_profit, currency),
-        "SL": theme.money_or_dash(stop_loss, currency),
-        "Potential win": theme.money_or_dash(potential_win, currency),
-        "Potential loss": theme.money_or_dash(potential_loss, currency),
     }
+    if include_unrealized_pnl:
+        unrealized = None
+        if (
+            avg_cost is not None
+            and mark_price is not None
+            and quantity > 0
+        ):
+            unrealized = (mark_price - avg_cost) * quantity
+        row["Unrealized P&L"] = _money_signed_or_dash(unrealized, currency)
+    row["TP"] = theme.money_or_dash(take_profit, currency)
+    row["SL"] = theme.money_or_dash(stop_loss, currency)
+    row["Potential win"] = theme.money_or_dash(potential_win, currency)
+    row["Potential loss"] = theme.money_or_dash(potential_loss, currency)
+    return row
 
 
 def open_position_rows(
@@ -336,11 +343,13 @@ def open_position_rows(
     *,
     currency: str = "USD",
     mark_prices: Optional[Dict[str, float]] = None,
+    include_unrealized_pnl: bool = False,
 ) -> List[Dict[str, str]]:
-    """Open positions table — identical columns/formulas running or stopped.
+    """Open positions table shared by Trading / Present.
 
     Columns: Symbol, Quantity, Value (qty×avg), Avg cost, Market value
-    (qty×latest mark), Unrealized P&L ((mark−avg)×qty), TP, SL,
+    (qty×latest mark), optional Unrealized P&L ((mark−avg)×qty) only when
+    ``include_unrealized_pnl`` is True (algo running), TP, SL,
     Potential win/loss.
 
     One code path always: journal open brackets define the rows and TP/SL.
@@ -381,6 +390,7 @@ def open_position_rows(
             take_profit=_positive_float(trade.get("take_profit_price")),
             stop_loss=_positive_float(trade.get("stop_loss_price")),
             currency=currency,
+            include_unrealized_pnl=include_unrealized_pnl,
         ))
 
     for symbol, pos in live_by_symbol.items():
@@ -400,6 +410,7 @@ def open_position_rows(
             take_profit=_positive_float(br.get("take_profit_price")),
             stop_loss=_positive_float(br.get("stop_loss_price")),
             currency=currency,
+            include_unrealized_pnl=include_unrealized_pnl,
         ))
     return rows
 
@@ -644,7 +655,7 @@ def render(store=None) -> None:
             marks = mark_prices_from_store(get_store())
             rows = open_position_rows(
                 journal, live_positions, currency=currency,
-                mark_prices=marks,
+                mark_prices=marks, include_unrealized_pnl=True,
             )
             if rows:
                 st.dataframe(pd.DataFrame(rows), width="stretch",
@@ -655,11 +666,12 @@ def render(store=None) -> None:
         theme.section(
             "Open positions",
             "Symbol, quantity, value (qty×avg), avg cost, market value "
-            "(qty×latest mark), unrealized P&L, TP, SL, potential win/loss",
+            "(qty×latest mark), TP, SL, potential win/loss",
         )
         marks = mark_prices_from_store(get_store())
         rows = open_position_rows(
             journal, None, currency=currency, mark_prices=marks,
+            include_unrealized_pnl=False,
         )
         if rows:
             st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)

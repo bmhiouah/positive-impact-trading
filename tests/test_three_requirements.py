@@ -382,14 +382,18 @@ def test_live_trading_nav_wires_allocation():
     )
 
 
-_OPEN_POSITION_COLUMNS = (
+_OPEN_POSITION_COLUMNS_STOPPED = (
+    "Symbol", "Quantity", "Value", "Avg cost", "Market value",
+    "TP", "SL", "Potential win", "Potential loss",
+)
+_OPEN_POSITION_COLUMNS_RUNNING = (
     "Symbol", "Quantity", "Value", "Avg cost", "Market value",
     "Unrealized P&L", "TP", "SL", "Potential win", "Potential loss",
 )
 
 
 def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
-    """Stopped-algo path: full column set from open journal brackets."""
+    """Stopped-algo path: columns without Unrealized P&L."""
     from marketmind.cockpit.tabs.trading import open_position_rows
     from marketmind.data import DataStore
     from marketmind.journal import PaperJournal
@@ -414,13 +418,13 @@ def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
     store.close()
     by_symbol = {r["Symbol"]: r for r in rows}
     assert set(by_symbol) == {"AAPL", "SPX"}
-    assert list(by_symbol["AAPL"]) == list(_OPEN_POSITION_COLUMNS)
+    assert list(by_symbol["AAPL"]) == list(_OPEN_POSITION_COLUMNS_STOPPED)
+    assert "Unrealized P&L" not in by_symbol["AAPL"]
     assert by_symbol["AAPL"]["Quantity"] == "10"
     assert by_symbol["AAPL"]["Avg cost"] == "$100.00"
     assert by_symbol["AAPL"]["Value"] == "$1,000.00"
-    # Without a separate mark, Market value falls back to qty×avg → P&L 0.
+    # Without a separate mark, Market value falls back to qty×avg.
     assert by_symbol["AAPL"]["Market value"] == "$1,000.00"
-    assert by_symbol["AAPL"]["Unrealized P&L"] == "+$0.00"
     assert by_symbol["AAPL"]["TP"] == "$105.00"
     assert by_symbol["AAPL"]["SL"] == "$97.00"
     assert by_symbol["AAPL"]["Potential win"] == "$50.00"
@@ -455,8 +459,7 @@ def test_open_position_rows_stopped_mkt_zero_entry_uses_reference(tmp_path):
     assert rows[0]["Avg cost"] == "$359.27"
     assert rows[0]["Value"] == "$93,052.22"  # 259 × 359.275
     assert rows[0]["Market value"] == "$89,867.82"  # 259 × 346.98
-    # (346.98 − 359.275) × 259
-    assert rows[0]["Unrealized P&L"] == "-$3,184.40"
+    assert "Unrealized P&L" not in rows[0]
     assert rows[0]["SL"] == "$339.29"
     assert rows[0]["TP"] == "—"
 
@@ -483,20 +486,20 @@ def test_open_position_rows_market_value_uses_mark_not_only_avg(tmp_path):
         journal,
         [{"symbol": "MSFT", "position": 10.0, "avg_cost": 400.0,
           "market_price": 450.0, "market_value": 4500.0}],
-        currency="USD",
+        currency="USD", include_unrealized_pnl=True,
     )
     store.close()
     assert stopped[0]["Value"] == "$4,000.00"
     assert stopped[0]["Market value"] == "$4,500.00"
-    assert stopped[0]["Unrealized P&L"] == "+$500.00"
+    assert "Unrealized P&L" not in stopped[0]
     assert running[0]["Value"] == "$4,000.00"
     assert running[0]["Market value"] == "$4,500.00"
     assert running[0]["Unrealized P&L"] == "+$500.00"
     assert stopped[0]["Avg cost"] == running[0]["Avg cost"] == "$400.00"
 
 
-def test_open_position_rows_unrealized_pnl_running_vs_stopped(tmp_path):
-    """Unrealized P&L = (mark − avg) × qty on both paths."""
+def test_open_position_rows_unrealized_pnl_running_only(tmp_path):
+    """Unrealized P&L column only while running; formula (mark−avg)×qty."""
     from marketmind.cockpit.tabs.trading import open_position_rows
     from marketmind.data import DataStore
     from marketmind.journal import PaperJournal
@@ -513,17 +516,22 @@ def test_open_position_rows_unrealized_pnl_running_vs_stopped(tmp_path):
     marks = {"AAPL": 95.0}
     stopped = open_position_rows(
         journal, None, currency="USD", mark_prices=marks,
+        include_unrealized_pnl=False,
     )
     running = open_position_rows(
         journal,
         [{"symbol": "AAPL", "position": 10.0, "avg_cost": 100.0,
           "market_price": 95.0, "market_value": 950.0}],
-        currency="USD", mark_prices=marks,
+        currency="USD", mark_prices=marks, include_unrealized_pnl=True,
     )
     store.close()
-    assert stopped[0]["Unrealized P&L"] == "-$50.00"
+    assert "Unrealized P&L" not in stopped[0]
+    assert list(stopped[0]) == list(_OPEN_POSITION_COLUMNS_STOPPED)
+    assert list(running[0]) == list(_OPEN_POSITION_COLUMNS_RUNNING)
     assert running[0]["Unrealized P&L"] == "-$50.00"
-    assert stopped[0] == running[0]
+    # Shared cells match; only the unrealized column differs by presence.
+    for key in _OPEN_POSITION_COLUMNS_STOPPED:
+        assert stopped[0][key] == running[0][key]
 
 
 def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
@@ -545,10 +553,12 @@ def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
         "symbol": "MSFT", "position": 5.0, "avg_cost": 401.0,
         "market_price": 410.0, "market_value": 2050.0,
     }]
-    rows = open_position_rows(journal, live, currency="USD")
+    rows = open_position_rows(
+        journal, live, currency="USD", include_unrealized_pnl=True,
+    )
     store.close()
     assert len(rows) == 1
-    assert list(rows[0]) == list(_OPEN_POSITION_COLUMNS)
+    assert list(rows[0]) == list(_OPEN_POSITION_COLUMNS_RUNNING)
     assert rows[0]["Symbol"] == "MSFT"
     assert rows[0]["Quantity"] == "5"
     assert rows[0]["Value"] == "$2,005.00"
@@ -561,8 +571,8 @@ def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
     assert rows[0]["Potential loss"] == "$105.00"
 
 
-def test_open_position_rows_identical_running_vs_stopped(tmp_path):
-    """Same columns and values when live qty/avg/mark match journal + marks."""
+def test_open_position_rows_shared_cells_running_vs_stopped(tmp_path):
+    """Shared cells match; Unrealized P&L only on the running path."""
     from marketmind.cockpit.tabs.trading import open_position_rows
     from marketmind.data import DataStore
     from marketmind.journal import PaperJournal
@@ -584,11 +594,15 @@ def test_open_position_rows_identical_running_vs_stopped(tmp_path):
         journal,
         [{"symbol": "AAPL", "position": 10.0, "avg_cost": 100.0,
           "market_price": 101.0, "market_value": 1010.0}],
-        currency="USD", mark_prices=marks,
+        currency="USD", mark_prices=marks, include_unrealized_pnl=True,
     )
     store.close()
-    assert list(stopped[0]) == list(running[0]) == list(_OPEN_POSITION_COLUMNS)
-    assert stopped[0] == running[0]
+    assert list(stopped[0]) == list(_OPEN_POSITION_COLUMNS_STOPPED)
+    assert list(running[0]) == list(_OPEN_POSITION_COLUMNS_RUNNING)
+    assert "Unrealized P&L" not in stopped[0]
+    assert running[0]["Unrealized P&L"] == "+$10.00"
+    for key in _OPEN_POSITION_COLUMNS_STOPPED:
+        assert stopped[0][key] == running[0][key]
 
 
 def test_open_position_rows_empty_live_falls_back_to_journal(tmp_path):
@@ -624,3 +638,16 @@ def test_present_open_positions_not_gated_on_algo_running():
     assert "open_position_rows" in source
     assert "The algo is stopped" not in source
     assert "Positions show up here while it is running" not in source
+    # Unrealized P&L column is gated on algo_running; the table itself is not.
+    assert "include_unrealized_pnl=bool(state.algo_running)" in source
+
+
+def test_trading_tab_unrealized_pnl_only_when_running():
+    """Trading tab passes include_unrealized_pnl only on the running branch."""
+    import inspect
+
+    from marketmind.cockpit.tabs import trading
+
+    source = inspect.getsource(trading.render)
+    assert "include_unrealized_pnl=True" in source
+    assert "include_unrealized_pnl=False" in source
