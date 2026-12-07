@@ -27,9 +27,10 @@ def _diagnosis(state, journal, coverage) -> None:
         return
     if result.get("waiting") == "validation":
         theme.callout(
-            "Trade propositions are waiting for <b>Approve</b> or <b>Reject</b> "
-            "below — nothing is sent to IBKR paper until you validate.",
-            tone="info", caption="Awaiting validation",
+            "Entry suggestions are waiting for <b>Approve</b> or <b>Discard</b> "
+            "below — each shows take-profit and stop-loss. Nothing is sent to "
+            "IBKR paper until you approve one.",
+            tone="info", caption="Semi-manual review gate",
         )
         return
     missing_debt = sum(1 for row in coverage if not row.get("fundamentals"))
@@ -415,7 +416,15 @@ def open_position_rows(
     return rows
 
 
+def _pct_from_entry(level: float, entry: float) -> str:
+    """Signed percent distance from entry for the review gate."""
+    if entry <= 0:
+        return "—"
+    return f"{100.0 * (float(level) - float(entry)) / float(entry):+.1f}%"
+
+
 def _render_propositions(state, journal, currency: str) -> None:
+    """Semi-manual review gate: Approve → full TP+SL bracket; Discard → no IB."""
     runner = state.algo_runner
     pending = []
     if runner is not None and state.algo_running:
@@ -427,23 +436,30 @@ def _render_propositions(state, journal, currency: str) -> None:
         pending = journal.pending_propositions()
 
     theme.section(
-        "Trade propositions",
-        "Approve sends the paper bracket; Reject journals a note and skips IB",
+        "Review gate",
+        "Strategies suggest entries with take-profit and stop-loss. Approve "
+        "sends the full paper bracket; Discard journals a note and never "
+        "touches IBKR",
     )
     if not pending:
         theme.empty(
-            "No pending propositions",
-            "After Start Algo, sized entry ideas with reasons appear here "
-            "once per session for validation.",
+            "No pending suggestions",
+            "After Start Algo, sized entry ideas with TP+SL appear here "
+            "once per session — nothing goes to IBKR until you Approve.",
         )
         return
 
     if state.algo_running and runner is not None:
-        if st.button("Approve all eligible", key="approve_all_props",
-                     type="secondary"):
-            with st.spinner("Submitting approved brackets…"):
-                runner.approve_all_propositions()
-            st.rerun()
+        eligible_n = sum(1 for p in pending if p.get("compliance_ok"))
+        if eligible_n:
+            if st.button(
+                f"Approve all eligible ({eligible_n})",
+                key="approve_all_props",
+                type="secondary",
+            ):
+                with st.spinner("Submitting approved brackets…"):
+                    runner.approve_all_propositions()
+                st.rerun()
 
     for prop in pending:
         pid = int(prop["id"])
@@ -456,31 +472,52 @@ def _render_propositions(state, journal, currency: str) -> None:
         ok = bool(prop.get("compliance_ok"))
         reason = prop.get("rationale") or ""
         ethics = prop.get("compliance_note") or ""
-        header = (
-            f"**#{rank} {symbol}** · {qty:.0f} sh · "
-            f"ref {theme.money(entry, currency)} · "
-            f"stop {theme.money(stop, currency)}"
+        strategy = prop.get("strategy_key") or "—"
+        has_tp = target is not None and float(target) > entry
+        has_sl = 0 < stop < entry
+        tp_txt = (
+            f"{theme.money(float(target), currency)} "
+            f"({_pct_from_entry(float(target), entry)})"
+            if has_tp else "missing"
         )
-        if target:
-            header += f" · TP {theme.money(float(target), currency)}"
-        st.markdown(header)
+        sl_txt = (
+            f"{theme.money(stop, currency)} "
+            f"({_pct_from_entry(stop, entry)})"
+            if has_sl else "missing"
+        )
+        st.markdown(
+            f"**#{rank} {symbol}** · {qty:.0f} sh · strategy `{strategy}` · "
+            f"entry ref {theme.money(entry, currency)}"
+        )
+        st.markdown(f"- **Take profit:** {tp_txt}")
+        st.markdown(f"- **Stop loss:** {sl_txt}")
         st.caption(reason)
         if not ok:
             st.warning(ethics or "Impact screen would block this buy.")
+        if not has_tp or not has_sl:
+            st.error(
+                "Incomplete suggestion — Approve stays locked until TP and SL "
+                "are both present."
+            )
         c1, c2, _ = st.columns([1, 1, 4])
-        can_act = bool(state.algo_running and runner is not None)
+        can_approve = bool(
+            state.algo_running and runner is not None and ok and has_tp and has_sl
+        )
         if c1.button("Approve", key=f"approve_prop_{pid}",
-                     type="primary", disabled=not can_act or not ok):
-            with st.spinner(f"Submitting {symbol}…"):
+                     type="primary", disabled=not can_approve):
+            with st.spinner(f"Submitting {symbol} bracket…"):
                 result = runner.approve_proposition(pid)
             if result.get("ok"):
-                st.success(f"Submitted {symbol}")
+                st.success(f"Submitted {symbol} with TP+SL")
             else:
                 st.error(result.get("error") or result.get("status") or "failed")
             st.rerun()
-        if c2.button("Reject", key=f"reject_prop_{pid}",
-                     type="secondary", disabled=not can_act):
-            runner.reject_proposition(pid)
+        # Discard is journal-only — allowed even when the algo is stopped.
+        if c2.button("Discard", key=f"discard_prop_{pid}", type="secondary"):
+            if runner is not None:
+                runner.discard_proposition(pid)
+            else:
+                journal.discard_proposition(pid)
             st.rerun()
 
 
@@ -553,9 +590,9 @@ def render(store=None) -> None:
         "Execution",
         "Trading",
         "Start opens the paper session, gap-fills prices for the investable "
-        "universe, proposes ranked entries for your Approve/Reject, then "
-        "sends only validated paper brackets. Exits and trailing stops stay "
-        "automated.",
+        "universe, and proposes ranked entries with TP+SL. Nothing goes to "
+        "IBKR until you Approve or Discard each suggestion. Exits and "
+        "trailing stops stay automated.",
     )
 
     state = sync_status(get_state())
@@ -619,9 +656,10 @@ def render(store=None) -> None:
         theme.callout(
             f"Every {config.POLL_INTERVAL:.0f}s the account is read and fills "
             "are checked. Once per session: gap-fill bars, rank m12 (or "
-            "per-stock) entries by strength / risk budget, then wait for "
-            f"Approve. Stop risks <b>{config.RISK_FRACTION:.1%}</b> of the "
-            f"account; trailing stop is <b>{config.ATR_MULTIPLE:.0f}×</b> ATR.",
+            "per-stock) entries with take-profit + stop-loss, then wait at "
+            "the review gate. Stop risks <b>"
+            f"{config.RISK_FRACTION:.1%}</b> of the account; trailing stop is "
+            f"<b>{config.ATR_MULTIPLE:.0f}×</b> ATR.",
             tone="info", caption="Current cycle",
         )
     _diagnosis(state, journal, coverage)
@@ -705,6 +743,7 @@ def render(store=None) -> None:
             f"enabled files under **`{config.STOCKS_DIR}/`**. Market data is "
             f"delayed (type {config.MARKET_DATA_TYPE}). Capital is read from "
             "NetLiquidation. Start gap-fills bars since each symbol's last "
-            "stored day, proposes ranked entries, and only submits after "
-            "Approve. Exits and trailing stops stay automated."
+            "stored day, proposes ranked entries with TP+SL, and only "
+            "submits a full bracket after Approve. Discard drops a suggestion "
+            "with no IB call. Exits and trailing stops stay automated."
         )

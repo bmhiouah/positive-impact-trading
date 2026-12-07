@@ -83,6 +83,10 @@ graceful `IB.disconnect()` releases client id 1.
 
 ## Lifecycle — pressing Start Algo
 
+Semi-manual entries: the runner **proposes** ranked buys with TP+SL into
+`paper_propositions`. The cockpit **Review gate** (Approve / Discard) is the
+only path that may call `submit_order`. Exits and trailing stops stay automated.
+
 ```mermaid
 flowchart TD
     A[Start Algo] --> B[stop previous run]
@@ -93,16 +97,18 @@ flowchart TD
     F --> G[PaperJournal.ensure_baseline + record]
     G --> H[start trading thread]
     H --> I[cycle: account snapshot -> record journal]
-    I --> J[_maybe_sync_data over the SAME session]
-    J --> K[coverage -> strategy_catalog.availability]
-    K --> L[run_all_ready: strongest BUY per symbol]
-    L --> M{no existing position / bracket?}
-    M -- no --> I
-    M -- yes --> N[ImpactExecutionEngine compliance gate]
-    N --> O[3-leg bracket: BUY + TP + SL]
-    O --> P[PaperJournal.record_bracket]
-    P --> I
-    Q[Stop Algo] --> R[IB.disconnect — brackets stay resting]
+    I --> J[_maybe_sync_data / gap-fill over the SAME session]
+    J --> K[once per NY session: manage exits / trails]
+    K --> L[propose ranked entries with TP+SL]
+    L --> M[paper_propositions pending — NO IB submit]
+    M --> N{cockpit Review gate}
+    N -- Discard --> O[journal discarded — no IB]
+    N -- Approve --> P[ImpactExecutionEngine ethics re-check]
+    P --> Q[3-leg bracket: BUY + TP + SL]
+    Q --> R[PaperJournal.record_bracket]
+    R --> I
+    O --> I
+    S[Stop Algo] --> T[IB.disconnect — brackets stay resting]
 ```
 
 ## Data layer

@@ -6,8 +6,8 @@ Lifecycle (this is what the cockpit's "Start Algo" button triggers):
     2. read the account snapshot via the API         <- capital comes from HERE
     3. record the original paper money once          <- the journal baseline
     4. gap-fill daily bars for the investable universe
-    5. once per session: propose ranked entries (do NOT auto-submit)
-    6. cockpit Approve/Reject → only then paper brackets
+    5. once per session: propose ranked entries with TP+SL (do NOT auto-submit)
+    6. cockpit Approve/Discard review gate → only then paper brackets
     7. exits / trailing stops stay automated
 
     The runner is fully synchronous and thread-based. Streamlit executes scripts
@@ -748,22 +748,35 @@ class LiveTradingRunner:
     def pending_propositions(self) -> List[Dict[str, Any]]:
         return self._journal.pending_propositions()
 
-    def reject_proposition(self, proposition_id: int,
-                           note: str = "rejected in cockpit") -> Dict[str, Any]:
-        """Mark a pending idea rejected — no IB call."""
+    def discard_proposition(self, proposition_id: int,
+                            note: str = "discarded in cockpit") -> Dict[str, Any]:
+        """Mark a pending suggestion discarded — never touches IBKR.
+
+        Safe while the algo is stopped: discarding is journal-only.
+        """
         prop = self._journal.get_proposition(proposition_id)
         if prop is None:
             return {"ok": False, "error": "not found"}
         if str(prop.get("status") or "").lower() != "pending":
             return {"ok": False, "error": f"status is {prop.get('status')}"}
         self._journal.set_proposition_status(
-            proposition_id, "rejected", note=note,
+            proposition_id, "discarded", note=note,
         )
-        logger.info("Proposition %s %s rejected", proposition_id, prop["symbol"])
-        return {"ok": True, "symbol": prop["symbol"], "status": "rejected"}
+        logger.info("Proposition %s %s discarded", proposition_id, prop["symbol"])
+        return {"ok": True, "symbol": prop["symbol"], "status": "discarded"}
+
+    # Back-compat alias used by older tests / call sites.
+    def reject_proposition(self, proposition_id: int,
+                           note: str = "discarded in cockpit") -> Dict[str, Any]:
+        """Alias for :meth:`discard_proposition`."""
+        return self.discard_proposition(proposition_id, note=note)
 
     def approve_proposition(self, proposition_id: int) -> Dict[str, Any]:
-        """Validate again, then submit the paper bracket for one proposition."""
+        """Human review gate: re-check ethics, then submit full TP+SL bracket.
+
+        Nothing reaches IBKR unless this path succeeds. Refuses when TP or SL
+        is missing/invalid so every approved entry is a complete bracket.
+        """
         prop = self._journal.get_proposition(proposition_id)
         if prop is None:
             return {"ok": False, "error": "not found"}
@@ -776,7 +789,29 @@ class LiveTradingRunner:
         quantity = int(prop["quantity"])
         price = float(prop["entry_ref"])
         stop = float(prop["stop_price"])
-        target = self._ensure_target(price, prop.get("target_price"))
+        raw_target = prop.get("target_price")
+        if raw_target is None or float(raw_target) <= 0:
+            return {
+                "ok": False,
+                "symbol": symbol,
+                "status": "error",
+                "error": "suggestion missing take-profit — cannot approve",
+            }
+        if not (0 < stop < price):
+            return {
+                "ok": False,
+                "symbol": symbol,
+                "status": "error",
+                "error": f"invalid stop {stop} vs entry {price}",
+            }
+        target = self._ensure_target(price, raw_target)
+        if not (target > price):
+            return {
+                "ok": False,
+                "symbol": symbol,
+                "status": "error",
+                "error": f"invalid take-profit {target} vs entry {price}",
+            }
         signal = {
             "symbol": symbol,
             "stop": stop,
@@ -836,14 +871,21 @@ class LiveTradingRunner:
         return {"ok": False, "symbol": symbol, "status": outcome}
 
     def approve_all_propositions(self) -> Dict[str, Any]:
-        """Approve every pending proposition that still passes compliance."""
-        results = []
-        for prop in list(self.pending_propositions()):
-            results.append(self.approve_proposition(int(prop["id"])))
+        """Approve only pending suggestions that already passed ethics preview.
+
+        Non-compliant rows stay pending for Discard (or later debt fill) —
+        bulk approve never sends them to IBKR.
+        """
+        pending = list(self.pending_propositions())
+        eligible = [prop for prop in pending if prop.get("compliance_ok")]
+        results = [
+            self.approve_proposition(int(prop["id"])) for prop in eligible
+        ]
         submitted = sum(1 for r in results if r.get("status") == "submitted")
         return {
             "ok": True,
             "count": len(results),
+            "skipped_ineligible": len(pending) - len(eligible),
             "submitted": submitted,
             "results": results,
         }

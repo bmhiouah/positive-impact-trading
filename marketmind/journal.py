@@ -764,12 +764,34 @@ class PaperJournal:
             return int(cur.rowcount or 0)
 
     def record_propositions(self, rows: List[Dict[str, Any]]) -> List[int]:
-        """Insert sized entry ideas as ``pending``. Returns new row ids."""
+        """Insert sized entry ideas as ``pending``. Returns new row ids.
+
+        Every suggestion must carry a stop and take-profit price — the
+        semi-manual gate reviews both before any IBKR submit.
+        """
         ids: List[int] = []
         if not rows:
             return ids
         with self._lock:
             for row in rows:
+                entry = float(row["entry_ref"])
+                stop = float(row["stop_price"])
+                target = row.get("target_price")
+                if target is None:
+                    raise ValueError(
+                        f"proposition for {row.get('symbol')} missing target_price"
+                    )
+                target_f = float(target)
+                if not (0 < stop < entry):
+                    raise ValueError(
+                        f"proposition for {row.get('symbol')} has invalid stop "
+                        f"{stop} vs entry {entry}"
+                    )
+                if not (target_f > entry):
+                    raise ValueError(
+                        f"proposition for {row.get('symbol')} has invalid "
+                        f"take-profit {target_f} vs entry {entry}"
+                    )
                 cur = self.conn.execute(
                     """INSERT INTO paper_propositions
                        (created_at_utc, session_date, symbol, quantity,
@@ -783,9 +805,9 @@ class PaperJournal:
                         str(row["session_date"]),
                         str(row["symbol"]),
                         float(row["quantity"]),
-                        float(row["entry_ref"]),
-                        float(row["stop_price"]),
-                        row.get("target_price"),
+                        entry,
+                        stop,
+                        target_f,
                         row.get("rationale"),
                         row.get("strategy_key"),
                         int(row.get("rank") or 0),
@@ -801,7 +823,7 @@ class PaperJournal:
         return ids
 
     def pending_propositions(self) -> List[Dict[str, Any]]:
-        """Open propositions waiting for Approve / Reject."""
+        """Open suggestions waiting for Approve / Discard in the cockpit."""
         rows = self.conn.execute(
             """SELECT id, created_at_utc, session_date, symbol, quantity,
                       entry_ref, stop_price, target_price, rationale,
@@ -823,6 +845,13 @@ class PaperJournal:
             item["compliance_ok"] = bool(item["compliance_ok"])
             out.append(item)
         return out
+
+    def discard_proposition(self, proposition_id: int,
+                            note: str = "discarded in cockpit") -> bool:
+        """Journal-only discard — no IBKR call. Works with algo stopped."""
+        return self.set_proposition_status(
+            int(proposition_id), "discarded", note=note,
+        )
 
     def get_proposition(self, proposition_id: int) -> Optional[Dict[str, Any]]:
         row = self.conn.execute(

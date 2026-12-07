@@ -222,7 +222,22 @@ def test_decide_proposes_without_submit(tmp_path, monkeypatch):
     runner._store.close()
 
 
-def test_reject_proposition_no_ib_call(tmp_path, monkeypatch):
+def test_discard_proposition_no_ib_call(tmp_path, monkeypatch):
+    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
+    runner._adapter.submit_order = MagicMock()
+    runner._adapter.get_positions = MagicMock(return_value=[])
+    runner._adapter.get_open_orders = MagicMock(return_value=[])
+    runner._decide(snap, session)
+    prop = runner.pending_propositions()[0]
+    out = runner.discard_proposition(int(prop["id"]))
+    assert out["ok"] is True
+    assert out["status"] == "discarded"
+    runner._adapter.submit_order.assert_not_called()
+    assert runner.pending_propositions() == []
+    runner._store.close()
+
+
+def test_reject_alias_discards(tmp_path, monkeypatch):
     runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
     runner._adapter.submit_order = MagicMock()
     runner._adapter.get_positions = MagicMock(return_value=[])
@@ -231,9 +246,8 @@ def test_reject_proposition_no_ib_call(tmp_path, monkeypatch):
     prop = runner.pending_propositions()[0]
     out = runner.reject_proposition(int(prop["id"]))
     assert out["ok"] is True
-    assert out["status"] == "rejected"
+    assert out["status"] == "discarded"
     runner._adapter.submit_order.assert_not_called()
-    assert runner.pending_propositions() == []
     runner._store.close()
 
 
@@ -283,7 +297,7 @@ def test_journal_propositions_roundtrip(tmp_path):
         "quantity": 3,
         "entry_ref": 400.0,
         "stop_price": 380.0,
-        "target_price": None,
+        "target_price": 420.0,
         "rationale": "m12 · close 400",
         "strategy_key": "m12",
         "rank": 1,
@@ -295,12 +309,150 @@ def test_journal_propositions_roundtrip(tmp_path):
     assert len(ids) == 1
     pending = journal.pending_propositions()
     assert pending[0]["symbol"] == "MSFT"
-    assert journal.set_proposition_status(ids[0], "rejected", note="nope")
+    assert float(pending[0]["target_price"]) == 420.0
+    assert journal.discard_proposition(ids[0], note="nope")
     assert journal.pending_propositions() == []
     row = journal.get_proposition(ids[0])
-    assert row["status"] == "rejected"
+    assert row["status"] == "discarded"
     assert row["note"] == "nope"
     store.close()
+
+
+def test_journal_rejects_proposition_without_tp(tmp_path):
+    store = DataStore(tmp_path / "j.db")
+    journal = PaperJournal(store)
+    with pytest.raises(ValueError, match="target_price"):
+        journal.record_propositions([{
+            "session_date": "2024-07-15",
+            "symbol": "MSFT",
+            "quantity": 3,
+            "entry_ref": 400.0,
+            "stop_price": 380.0,
+            "target_price": None,
+            "rationale": "m12",
+            "strategy_key": "m12",
+            "rank": 1,
+            "score": 0.2,
+            "compliance_ok": True,
+        }])
+    store.close()
+
+
+def test_approve_refuses_missing_take_profit(tmp_path, monkeypatch):
+    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
+    runner._adapter.submit_order = MagicMock()
+    runner._adapter.get_positions = MagicMock(return_value=[])
+    runner._adapter.get_open_orders = MagicMock(return_value=[])
+    runner._adapter._connected = True
+    runner._adapter._ib = MagicMock()
+    runner._thread = MagicMock()
+    runner._thread.is_alive = MagicMock(return_value=True)
+    # Bypass record_propositions validation to simulate a legacy bad row.
+    with runner._journal._lock:
+        cur = runner._journal.conn.execute(
+            """INSERT INTO paper_propositions
+               (created_at_utc, session_date, symbol, quantity,
+                entry_ref, stop_price, target_price, rationale,
+                strategy_key, rank, score, compliance_ok,
+                compliance_note, status, account_id, note)
+               VALUES ('2024-07-15T00:00:00+00:00', '2024-07-15', 'AAA', 1,
+                       100.0, 90.0, NULL, 'legacy', 'm12', 1, 0.1, 1,
+                       NULL, 'pending', 'DU123', NULL)"""
+        )
+        runner._journal.conn.commit()
+        pid = int(cur.lastrowid)
+    out = runner.approve_proposition(pid)
+    assert out["ok"] is False
+    assert "take-profit" in str(out.get("error") or "").lower()
+    runner._adapter.submit_order.assert_not_called()
+    runner._store.close()
+
+
+def test_approve_all_skips_ineligible(tmp_path, monkeypatch):
+    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
+    runner._adapter.get_positions = MagicMock(return_value=[])
+    runner._adapter.get_open_orders = MagicMock(return_value=[])
+    runner._adapter._connected = True
+    runner._adapter._ib = MagicMock()
+    runner._adapter.get_account_snapshot = MagicMock(return_value=snap)
+    runner._adapter.submit_order = MagicMock(return_value={
+        "approved": True,
+        "submitted": True,
+        "order_id": 42,
+        "entry_type": "MKT",
+        "entry_price": None,
+        "reference_price": 119.0,
+        "take_profit_order_id": 44,
+        "take_profit_price": round(119.0 * 1.05, 2),
+        "stop_loss_order_id": 43,
+        "stop_loss_price": 110.0,
+        "status": "Submitted",
+    })
+    runner._thread = MagicMock()
+    runner._thread.is_alive = MagicMock(return_value=True)
+    runner._journal.record_propositions([
+        {
+            "session_date": session.isoformat(),
+            "symbol": "AAA",
+            "quantity": 2,
+            "entry_ref": 119.0,
+            "stop_price": 110.0,
+            "target_price": round(119.0 * 1.05, 2),
+            "rationale": "ok",
+            "strategy_key": "m12",
+            "rank": 1,
+            "score": 1.0,
+            "compliance_ok": True,
+            "account_id": "DU123",
+        },
+        {
+            "session_date": session.isoformat(),
+            "symbol": "BBB",
+            "quantity": 2,
+            "entry_ref": 50.0,
+            "stop_price": 45.0,
+            "target_price": 55.0,
+            "rationale": "blocked",
+            "strategy_key": "m12",
+            "rank": 2,
+            "score": 0.5,
+            "compliance_ok": False,
+            "compliance_note": "no debt",
+            "account_id": "DU123",
+        },
+    ])
+    out = runner.approve_all_propositions()
+    assert out["count"] == 1
+    assert out["skipped_ineligible"] == 1
+    assert out["submitted"] == 1
+    runner._adapter.submit_order.assert_called_once()
+    still = runner.pending_propositions()
+    assert len(still) == 1
+    assert still[0]["symbol"] == "BBB"
+    runner._store.close()
+
+
+def test_discard_works_without_connection(tmp_path, monkeypatch):
+    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
+    runner._adapter.submit_order = MagicMock()
+    runner._adapter.get_positions = MagicMock(return_value=[])
+    runner._adapter.get_open_orders = MagicMock(return_value=[])
+    runner._decide(snap, session)
+    runner._running = False
+    runner._adapter._connected = False
+    prop = runner.pending_propositions()[0]
+    out = runner.discard_proposition(int(prop["id"]))
+    assert out["ok"] is True
+    assert out["status"] == "discarded"
+    runner._adapter.submit_order.assert_not_called()
+    runner._store.close()
+
+
+def test_review_gate_pct_helper():
+    from marketmind.cockpit.tabs.trading import _pct_from_entry
+
+    assert _pct_from_entry(105.0, 100.0) == "+5.0%"
+    assert _pct_from_entry(95.0, 100.0) == "-5.0%"
 
 
 # ---------------------------------------------------------------------------
