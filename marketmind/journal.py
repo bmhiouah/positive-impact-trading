@@ -52,6 +52,22 @@ class Baseline:
     original_cash: float
     original_equity: float
     currency: str = "USD"
+    original_accrued_cash: float = 0.0
+
+
+def interest_from_accrued(accrued_cash: float, original_accrued_cash: float) -> float:
+    """IBKR financing P&L = change in AccruedCash since the baseline.
+
+    Do **not** derive interest as ``ΔNetLiq − (realized + unrealized)``. That
+    residual also absorbs FX translation on multi-currency sleeves, so a EUR
+    paper account funding USD stocks can show a large fake "debit interest"
+    on the last journal day while BASE cash is still largely positive.
+
+    AccruedCash is the broker's own credit/debit interest ledger (BASE net).
+    It can still go negative when a *currency* cash balance is short even if
+    BASE ``TotalCashValue`` stays positive — that is real IBKR debit interest.
+    """
+    return float(accrued_cash or 0.0) - float(original_accrued_cash or 0.0)
 
 
 @dataclass(frozen=True)
@@ -141,6 +157,7 @@ class PaperJournal:
                 original_cash     REAL NOT NULL,
                 original_equity   REAL NOT NULL,
                 currency          TEXT NOT NULL DEFAULT 'USD',
+                original_accrued_cash REAL NOT NULL DEFAULT 0,
                 source            TEXT NOT NULL DEFAULT 'IBKR'
             )
             """
@@ -217,7 +234,10 @@ class PaperJournal:
     def _migrate(self) -> None:
         """Add newer columns to databases created by the first MVP."""
         additions = {
-            "paper_baseline": {"currency": "TEXT NOT NULL DEFAULT 'USD'"},
+            "paper_baseline": {
+                "currency": "TEXT NOT NULL DEFAULT 'USD'",
+                "original_accrued_cash": "REAL NOT NULL DEFAULT 0",
+            },
             "paper_daily": {
                 "accrued_cash": "REAL NOT NULL DEFAULT 0",
                 "realized_pnl": "REAL NOT NULL DEFAULT 0",
@@ -243,18 +263,69 @@ class PaperJournal:
                     self.conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"
                     )
-        # Legacy rows already hold `pnl_vs_original` and `trading_pnl`; the
-        # residual is interest/fees. Derive it instead of leaving a misleading
-        # zero in the new column. Idempotent, and only touches migrated rows.
+        # Legacy flat-cash rows (AccruedCash not yet recorded) still need the
+        # residual fill so early charts do not claim "no interest".
         self.conn.execute(
             """UPDATE paper_daily
                   SET interest_pnl = pnl_vs_original - trading_pnl
                 WHERE interest_pnl = 0
-                  AND pnl_vs_original <> trading_pnl"""
+                  AND pnl_vs_original <> trading_pnl
+                  AND COALESCE(accrued_cash, 0) = 0"""
         )
+        self._backfill_original_accrued()
+        self._recompute_interest_from_accrued()
         # Keep blocked rows: the cockpit journal explains compliance refusals
         # (missing debt ratio, excluded sector). They never count as trades.
         self.conn.commit()
+
+    def _backfill_original_accrued(self) -> None:
+        """Recover baseline AccruedCash for DBs created before it was stored.
+
+        On early days the residual matched AccruedCash, so
+        ``accrued_cash - interest_pnl`` reconstructs the opening accrued
+        balance. Prefer the earliest accrued day so a later FX-poisoned
+        residual cannot rewrite the baseline.
+        """
+        row = self.conn.execute(
+            "SELECT original_accrued_cash FROM paper_baseline WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            return
+        if abs(float(row[0] or 0.0)) > 1e-9:
+            return
+        inferred = self.conn.execute(
+            """SELECT accrued_cash - interest_pnl FROM paper_daily
+               WHERE accrued_cash IS NOT NULL AND accrued_cash <> 0
+               ORDER BY date_utc ASC LIMIT 1"""
+        ).fetchone()
+        if inferred is None:
+            return
+        self.conn.execute(
+            "UPDATE paper_baseline SET original_accrued_cash = ? WHERE id = 1",
+            (float(inferred[0]),),
+        )
+
+    def _recompute_interest_from_accrued(self) -> None:
+        """Rewrite accrued days from AccruedCash so FX cannot look like a loan.
+
+        Rows that never stored AccruedCash keep their residual interest.
+        ``trading_pnl`` is restated as ``pnl_vs_original - interest_pnl`` so the
+        stacked journal chart still sums to the total change. Realized and
+        unrealized columns stay as the last IBKR tags that were stored.
+        """
+        base = self.conn.execute(
+            "SELECT original_accrued_cash FROM paper_baseline WHERE id = 1"
+        ).fetchone()
+        if base is None:
+            return
+        original_accrued = float(base[0] or 0.0)
+        self.conn.execute(
+            """UPDATE paper_daily
+                  SET interest_pnl = accrued_cash - ?,
+                      trading_pnl = pnl_vs_original - (accrued_cash - ?)
+                WHERE COALESCE(accrued_cash, 0) <> 0""",
+            (original_accrued, original_accrued),
+        )
 
     # ------------------------------------------------------------------
     # Baseline (the original paper money)
@@ -263,7 +334,8 @@ class PaperJournal:
     def baseline(self) -> Optional[Baseline]:
         row = self.conn.execute(
             """SELECT recorded_at_utc, account_id, original_capital,
-                      original_cash, original_equity, currency
+                      original_cash, original_equity, currency,
+                      original_accrued_cash
                FROM paper_baseline WHERE id = 1"""
         ).fetchone()
         if row is None:
@@ -272,6 +344,7 @@ class PaperJournal:
             recorded_at_utc=row[0], account_id=row[1],
             original_capital=float(row[2]), original_cash=float(row[3]),
             original_equity=float(row[4]), currency=row[5] or "USD",
+            original_accrued_cash=float(row[6] or 0.0),
         )
 
     def ensure_baseline(self, snapshot: AccountSnapshot) -> Baseline:
@@ -288,6 +361,7 @@ class PaperJournal:
                 placeholder = str(existing.currency or "").strip().upper() in {
                     "BASE", "USD", "", "NONE"
                 }
+                changed = False
                 if (_is_currency_code(reported)
                         and reported != existing.currency
                         and placeholder):
@@ -302,6 +376,26 @@ class PaperJournal:
                         "WHERE currency IS NULL OR UPPER(currency) <> ?",
                         (reported, reported),
                     )
+                    changed = True
+                # Opening AccruedCash is also metadata: fill once when the
+                # column was added after the baseline row already existed.
+                if abs(float(existing.original_accrued_cash or 0.0)) < 1e-9:
+                    self._backfill_original_accrued()
+                    existing = self.baseline() or existing
+                    if (existing is not None
+                            and abs(float(existing.original_accrued_cash or 0.0)) < 1e-9
+                            and abs(float(snapshot.accrued_cash or 0.0)) > 1e-9):
+                        # No history to infer from; trust the first API value
+                        # seen after the column existed (never overwrite later).
+                        self.conn.execute(
+                            "UPDATE paper_baseline SET original_accrued_cash = ? "
+                            "WHERE id = 1",
+                            (float(snapshot.accrued_cash or 0.0),),
+                        )
+                        changed = True
+                if changed:
+                    self.conn.commit()
+                    self._recompute_interest_from_accrued()
                     self.conn.commit()
                     existing = self.baseline()
                 return existing
@@ -310,10 +404,12 @@ class PaperJournal:
             c.execute(
                 """INSERT OR IGNORE INTO paper_baseline
                    (id, recorded_at_utc, account_id, original_capital,
-                    original_cash, original_equity, currency, source)
-                   VALUES (1, ?, ?, ?, ?, ?, ?, 'IBKR')""",
+                    original_cash, original_equity, currency,
+                    original_accrued_cash, source)
+                   VALUES (1, ?, ?, ?, ?, ?, ?, ?, 'IBKR')""",
                 (_utcnow(), snapshot.account_id, float(snapshot.net_liquidation),
-                 split.cash, split.equity, snapshot.currency),
+                 split.cash, split.equity, snapshot.currency,
+                 float(snapshot.accrued_cash or 0.0)),
             )
             c.commit()
             logger.info(
@@ -349,12 +445,18 @@ class PaperJournal:
             elif not _is_currency_code(currency):
                 currency = "USD"
             original = base.original_capital if base else snapshot.net_liquidation
+            original_accrued = (
+                base.original_accrued_cash if base else float(snapshot.accrued_cash or 0.0)
+            )
             current = float(snapshot.net_liquidation)
             total_change = current - float(original)
             realized = float(snapshot.realized_pnl or 0.0)
             unrealized = float(snapshot.unrealized_pnl or 0.0)
-            trading_pnl = realized + unrealized
-            interest_pnl = total_change - trading_pnl
+            accrued = float(snapshot.accrued_cash or 0.0)
+            # Interest follows AccruedCash, not the NetLiq residual (FX lives
+            # in trading_pnl so the stacked chart still sums to total_change).
+            interest_pnl = interest_from_accrued(accrued, original_accrued)
+            trading_pnl = total_change - interest_pnl
             orders_today = self.conn.execute(
                 "SELECT COUNT(*) FROM paper_orders "
                 "WHERE substr(timestamp_utc, 1, 10) = ?", (_today(),)
@@ -386,7 +488,7 @@ class PaperJournal:
                      interest_pnl    = excluded.interest_pnl,
                      currency        = excluded.currency""",
                 (_today(), current, split.cash, split.equity, total_change,
-                 orders_today, _utcnow(), float(snapshot.accrued_cash or 0.0),
+                 orders_today, _utcnow(), accrued,
                  realized, unrealized, trading_pnl, interest_pnl,
                  currency),
             )
@@ -421,28 +523,35 @@ class PaperJournal:
             unrealized = float(snapshot.unrealized_pnl or 0.0)
             accrued = float(snapshot.accrued_cash or 0.0)
             currency = snapshot.currency or base.currency
+            total_change = current - base.original_capital
+            interest = interest_from_accrued(accrued, base.original_accrued_cash)
+            trading = total_change - interest
         else:
             latest = self.latest()
             if latest is None:
                 current = base.original_capital
                 realized = unrealized = accrued = 0.0
+                interest = trading = 0.0
             else:
                 current = float(latest["net_liquidation"])
                 realized = float(latest["realized_pnl"])
                 unrealized = float(latest["unrealized_pnl"])
                 accrued = float(latest["accrued_cash"])
+                # Trust the migrated journal row: early days may have residual
+                # interest with AccruedCash still stored as 0.
+                interest = float(latest["interest_pnl"])
+                trading = float(latest["trading_pnl"])
             currency = base.currency
-        total_change = current - base.original_capital
-        trading_pnl = realized + unrealized
+            total_change = current - base.original_capital
         return PnlBreakdown(
             currency=currency,
             original=base.original_capital,
             current=current,
             total_change=total_change,
-            trading_pnl=trading_pnl,
+            trading_pnl=trading,
             realized_pnl=realized,
             unrealized_pnl=unrealized,
-            interest_and_other=total_change - trading_pnl,
+            interest_and_other=interest,
             accrued_cash=accrued,
             trades_count=self.conn.execute(
                 "SELECT COUNT(*) FROM paper_orders"

@@ -107,9 +107,9 @@ def _explanation(pnl: PnlBreakdown, currency: str) -> None:
         theme.callout(
             f"Of the <b>{theme.money(pnl.total_change, currency, signed=True)}</b> "
             f"total change, <b>{theme.money(pnl.trading_pnl, currency, signed=True)}</b> "
-            "comes from trading (realized + unrealized P&L) and "
+            "comes from trading and FX, and "
             f"<b>{theme.money(pnl.interest_and_other, currency, signed=True)}</b> "
-            "from interest, fees and FX on idle cash.",
+            "from IBKR AccruedCash (credit/debit interest on cash balances).",
             tone="info", caption="Why the account moved",
         )
         return

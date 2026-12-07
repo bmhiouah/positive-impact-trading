@@ -143,6 +143,7 @@ overwrites them with API metadata.
 | `$LEDGER-Currency` on the synthetic `BASE` summary row contains the literal string `BASE`, while `$LEDGER-RealCurrency` contains the real code (`EUR` here). | `_pick_text_tag()` respects tag order and discards sentinels (`BASE`, `TOTAL`, `ALL`, `NONE`). The journal also refuses to persist anything that is not a 3-letter ISO code. |
 | `AccruedCash` grows on idle cash even with zero positions. | `accrued_cash` is recorded and the residual is shown as `interest_and_other`, never as trading P&L. |
 | Multi-currency ledgers list USD rows before EUR; when the synthetic `BASE` summary row is briefly missing, a hardcoded USD-before-EUR tag order picked a tiny USD `AccruedCash` / `UnrealizedPnL` fragment and made idle EUR cash look like negative interest. | `_infer_base_currency()` resolves the real account currency first (BASE `RealCurrency`, else largest `|NetLiquidation|`). Numeric tags then prefer `BASE`, then that currency — never USD ahead of EUR. Daily journal rows stay locked to the baseline ISO code. |
+| `interest_pnl = ΔNetLiq − (realized + unrealized)` dumps FX translation into "Interest & other". A EUR account funding USD stocks can show BASE cash ≫ 0 while USD `CashBalance` is deeply negative; the NetLiq residual then goes largely negative even though BASE `AccruedCash` is only a small net credit/debit. | Journal interest is `AccruedCash − original_accrued_cash`. Trading/FX absorbs the rest so the stacked chart still sums. Negative interest with BASE cash > 0 is allowed only when AccruedCash itself declined — the true IBKR case when a currency sleeve is short. |
 
 The paper account's base currency is **EUR**. Money formatting is derived from
 the API tag, never hardcoded.
@@ -180,18 +181,22 @@ No strategy emits a SELL. The runner sells only to close a long it already holds
 `record()` only touches `paper_daily`; it never appends to the legacy
 `account_snapshots` / `portfolio_equity` tables.
 
-`PnlBreakdown` separates `total_change` into `trading_pnl` (realized +
-unrealized) and `interest_and_other`. A flat paper account earns interest on
-idle cash: a `€56.45` rise with zero trades is **interest**, not a phantom gain.
+`PnlBreakdown` separates `total_change` into `interest_and_other`
+(`AccruedCash − original_accrued_cash`) and `trading_pnl` (the remainder,
+including FX). A flat paper account earns interest on idle cash: a `€56.45`
+rise with zero trades is **interest**, not a phantom gain.
 `allocation_of()` uses `GrossPositionValue` as equity and
 `NetLiquidation − equity` as cash, so accrued interest correctly stays in cash.
 
-`_migrate()` adds the newer columns to a first-MVP database, backfills
-`interest_pnl = pnl_vs_original − trading_pnl` on legacy rows (idempotent), and
-`ensure_baseline()` corrects a placeholder `currency` (`USD` from the first
-MVP, or the `BASE` sentinel) from a fresh API snapshot — and normalises all
-daily rows to the same code — without ever rewriting the immutable original
-capital. Once a real ISO code is stored, a transient sentinel cannot undo it.
+`_migrate()` adds the newer columns to a first-MVP database, residual-fills
+`interest_pnl` on legacy rows that never stored AccruedCash, recomputes
+accrued days as `accrued − original_accrued`, and `ensure_baseline()` corrects
+a placeholder `currency` (`USD` from the first MVP, or the `BASE` sentinel)
+from a fresh API snapshot — and normalises all daily rows to the same code —
+without ever rewriting the immutable original capital. It also fills
+`original_accrued_cash` once when that column was added after the baseline
+already existed. Once a real ISO code is stored, a transient sentinel cannot
+undo it.
 
 The raw data browser on the Journal page is read-only.
 

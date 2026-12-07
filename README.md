@@ -164,9 +164,10 @@ and never appends to legacy `account_snapshots` / `portfolio_equity`.
 
 Equity = `GrossPositionValue`; cash = `NetLiquidation − equity`. The residual
 between `NetLiquidation` and `TotalCashValue` on a flat account is **accrued
-interest**, not a stock position. A legacy database is migrated in place: the
-residual `pnl_vs_original − trading_pnl` is backfilled into `interest_pnl`, so
-old rows never claim the change came from trading.
+interest**, not a stock position. Journal interest is
+`AccruedCash − original_accrued_cash` (not `ΔNetLiq − trading`, which dumped FX
+into the interest column). Legacy rows without AccruedCash still get a residual
+backfill so old charts never claim the change came from trading.
 
 ## Orders
 
