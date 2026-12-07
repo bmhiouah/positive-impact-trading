@@ -374,8 +374,14 @@ def test_live_trading_nav_wires_allocation():
     )
 
 
+_OPEN_POSITION_COLUMNS = (
+    "Symbol", "Quantity", "Value", "Avg cost", "Market value",
+    "TP", "SL", "Potential win", "Potential loss",
+)
+
+
 def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
-    """Stopped-algo path: open journal brackets keep order-time TP/SL."""
+    """Stopped-algo path: full column set from open journal brackets."""
     from marketmind.cockpit.tabs.trading import open_position_rows
     from marketmind.data import DataStore
     from marketmind.journal import PaperJournal
@@ -400,14 +406,23 @@ def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
     store.close()
     by_symbol = {r["Symbol"]: r for r in rows}
     assert set(by_symbol) == {"AAPL", "SPX"}
-    assert by_symbol["AAPL"]["Take profit"] == "$105.00"
-    assert by_symbol["AAPL"]["Stop loss"] == "$97.00"
-    assert by_symbol["SPX"]["Take profit"] == "$5,200.00"
-    assert by_symbol["SPX"]["Stop loss"] == "$4,800.00"
+    assert list(by_symbol["AAPL"]) == list(_OPEN_POSITION_COLUMNS)
+    assert by_symbol["AAPL"]["Quantity"] == "10"
+    assert by_symbol["AAPL"]["Avg cost"] == "$100.00"
+    assert by_symbol["AAPL"]["Value"] == "$1,000.00"
+    assert by_symbol["AAPL"]["Market value"] == "$1,000.00"
+    assert by_symbol["AAPL"]["TP"] == "$105.00"
+    assert by_symbol["AAPL"]["SL"] == "$97.00"
+    assert by_symbol["AAPL"]["Potential win"] == "$50.00"
+    assert by_symbol["AAPL"]["Potential loss"] == "$30.00"
+    assert by_symbol["SPX"]["TP"] == "$5,200.00"
+    assert by_symbol["SPX"]["SL"] == "$4,800.00"
+    assert by_symbol["SPX"]["Potential win"] == "$400.00"
+    assert by_symbol["SPX"]["Potential loss"] == "$400.00"
 
 
 def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
-    """Running-algo path: live qty/value, TP/SL from journal."""
+    """Running-algo path: live qty/value, TP/SL and PnL from journal."""
     from marketmind.cockpit.tabs.trading import open_position_rows
     from marketmind.data import DataStore
     from marketmind.journal import PaperJournal
@@ -428,10 +443,16 @@ def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
     rows = open_position_rows(journal, live, currency="USD")
     store.close()
     assert len(rows) == 1
+    assert list(rows[0]) == list(_OPEN_POSITION_COLUMNS)
     assert rows[0]["Symbol"] == "MSFT"
-    assert rows[0]["Qty"] == "5"
-    assert rows[0]["Take profit"] == "$420.00"
-    assert rows[0]["Stop loss"] == "$380.00"
+    assert rows[0]["Quantity"] == "5"
+    assert rows[0]["Value"] == "$2,050.00"
+    assert rows[0]["Avg cost"] == "$401.00"
+    assert rows[0]["Market value"] == "$2,005.00"
+    assert rows[0]["TP"] == "$420.00"
+    assert rows[0]["SL"] == "$380.00"
+    assert rows[0]["Potential win"] == "$95.00"
+    assert rows[0]["Potential loss"] == "$105.00"
 
 
 def test_open_position_rows_empty_live_falls_back_to_journal(tmp_path):
@@ -453,7 +474,8 @@ def test_open_position_rows_empty_live_falls_back_to_journal(tmp_path):
     store.close()
     assert len(rows) == 1
     assert rows[0]["Symbol"] == "AAPL"
-    assert rows[0]["Take profit"] == "$105.00"
+    assert rows[0]["TP"] == "$105.00"
+    assert rows[0]["Potential win"] == "$50.00"
 
 
 def test_present_open_positions_not_gated_on_algo_running():

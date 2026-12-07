@@ -127,8 +127,8 @@ def render(store=None) -> None:
 
     theme.section(
         "📂  Open positions",
-        "What is held right now — take profit and stop set when the bracket "
-        "was sent",
+        "Symbol, quantity, value, avg cost, market value (qty×avg cost), "
+        "TP, SL, and potential win/loss if brackets hit",
     )
     if position_rows:
         st.dataframe(pd.DataFrame(position_rows), width="stretch",
