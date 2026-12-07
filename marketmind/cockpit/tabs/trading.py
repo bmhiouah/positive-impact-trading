@@ -274,6 +274,13 @@ def _resolve_mark_price(
     return avg_cost
 
 
+def _money_signed_or_dash(value: Optional[float], currency: str) -> str:
+    """Signed money for P&L cells; dash when unknown."""
+    if value is None or value == "":
+        return "—"
+    return theme.money(value, currency, signed=True)
+
+
 def _open_position_row(
     *,
     symbol: str,
@@ -295,6 +302,13 @@ def _open_position_row(
         if mark_price is not None and quantity > 0
         else None
     )
+    unrealized = None
+    if (
+        avg_cost is not None
+        and mark_price is not None
+        and quantity > 0
+    ):
+        unrealized = (mark_price - avg_cost) * quantity
     potential_win = None
     potential_loss = None
     if avg_cost is not None and quantity > 0:
@@ -308,6 +322,7 @@ def _open_position_row(
         "Value": theme.money_or_dash(cost_basis, currency),
         "Avg cost": theme.money_or_dash(avg_cost, currency),
         "Market value": theme.money_or_dash(market_value, currency),
+        "Unrealized P&L": _money_signed_or_dash(unrealized, currency),
         "TP": theme.money_or_dash(take_profit, currency),
         "SL": theme.money_or_dash(stop_loss, currency),
         "Potential win": theme.money_or_dash(potential_win, currency),
@@ -325,7 +340,8 @@ def open_position_rows(
     """Open positions table — identical columns/formulas running or stopped.
 
     Columns: Symbol, Quantity, Value (qty×avg), Avg cost, Market value
-    (qty×latest mark), TP, SL, Potential win/loss.
+    (qty×latest mark), Unrealized P&L ((mark−avg)×qty), TP, SL,
+    Potential win/loss.
 
     One code path always: journal open brackets define the rows and TP/SL.
     When live IBKR longs exist for a symbol, qty and avg cost overlay the
@@ -639,7 +655,7 @@ def render(store=None) -> None:
         theme.section(
             "Open positions",
             "Symbol, quantity, value (qty×avg), avg cost, market value "
-            "(qty×latest mark), TP, SL, potential win/loss",
+            "(qty×latest mark), unrealized P&L, TP, SL, potential win/loss",
         )
         marks = mark_prices_from_store(get_store())
         rows = open_position_rows(
