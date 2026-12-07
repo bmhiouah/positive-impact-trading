@@ -384,7 +384,7 @@ def test_live_trading_nav_wires_allocation():
 
 _OPEN_POSITION_COLUMNS = (
     "Symbol", "Quantity", "Value", "Avg cost", "Market value",
-    "TP", "SL", "Potential win", "Potential loss",
+    "Unrealized P&L", "TP", "SL", "Potential win", "Potential loss",
 )
 
 
@@ -418,8 +418,9 @@ def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
     assert by_symbol["AAPL"]["Quantity"] == "10"
     assert by_symbol["AAPL"]["Avg cost"] == "$100.00"
     assert by_symbol["AAPL"]["Value"] == "$1,000.00"
-    # Without a separate mark, Market value falls back to qty×avg.
+    # Without a separate mark, Market value falls back to qty×avg → P&L 0.
     assert by_symbol["AAPL"]["Market value"] == "$1,000.00"
+    assert by_symbol["AAPL"]["Unrealized P&L"] == "+$0.00"
     assert by_symbol["AAPL"]["TP"] == "$105.00"
     assert by_symbol["AAPL"]["SL"] == "$97.00"
     assert by_symbol["AAPL"]["Potential win"] == "$50.00"
@@ -454,6 +455,8 @@ def test_open_position_rows_stopped_mkt_zero_entry_uses_reference(tmp_path):
     assert rows[0]["Avg cost"] == "$359.27"
     assert rows[0]["Value"] == "$93,052.22"  # 259 × 359.275
     assert rows[0]["Market value"] == "$89,867.82"  # 259 × 346.98
+    # (346.98 − 359.275) × 259
+    assert rows[0]["Unrealized P&L"] == "-$3,184.40"
     assert rows[0]["SL"] == "$339.29"
     assert rows[0]["TP"] == "—"
 
@@ -485,9 +488,42 @@ def test_open_position_rows_market_value_uses_mark_not_only_avg(tmp_path):
     store.close()
     assert stopped[0]["Value"] == "$4,000.00"
     assert stopped[0]["Market value"] == "$4,500.00"
+    assert stopped[0]["Unrealized P&L"] == "+$500.00"
     assert running[0]["Value"] == "$4,000.00"
     assert running[0]["Market value"] == "$4,500.00"
+    assert running[0]["Unrealized P&L"] == "+$500.00"
     assert stopped[0]["Avg cost"] == running[0]["Avg cost"] == "$400.00"
+
+
+def test_open_position_rows_unrealized_pnl_running_vs_stopped(tmp_path):
+    """Unrealized P&L = (mark − avg) × qty on both paths."""
+    from marketmind.cockpit.tabs.trading import open_position_rows
+    from marketmind.data import DataStore
+    from marketmind.journal import PaperJournal
+
+    store = DataStore(tmp_path / "unrealized.db")
+    journal = PaperJournal(store)
+    journal.record_bracket(
+        symbol="AAPL", side="BUY", quantity=10.0,
+        entry_order_id=60, entry_type="MKT", entry_price=0.0,
+        reference_price=100.0, take_profit_order_id=61,
+        take_profit_price=105.0, stop_loss_order_id=62,
+        stop_loss_price=97.0, status="Submitted",
+    )
+    marks = {"AAPL": 95.0}
+    stopped = open_position_rows(
+        journal, None, currency="USD", mark_prices=marks,
+    )
+    running = open_position_rows(
+        journal,
+        [{"symbol": "AAPL", "position": 10.0, "avg_cost": 100.0,
+          "market_price": 95.0, "market_value": 950.0}],
+        currency="USD", mark_prices=marks,
+    )
+    store.close()
+    assert stopped[0]["Unrealized P&L"] == "-$50.00"
+    assert running[0]["Unrealized P&L"] == "-$50.00"
+    assert stopped[0] == running[0]
 
 
 def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
@@ -518,6 +554,7 @@ def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
     assert rows[0]["Value"] == "$2,005.00"
     assert rows[0]["Avg cost"] == "$401.00"
     assert rows[0]["Market value"] == "$2,050.00"
+    assert rows[0]["Unrealized P&L"] == "+$45.00"
     assert rows[0]["TP"] == "$420.00"
     assert rows[0]["SL"] == "$380.00"
     assert rows[0]["Potential win"] == "$95.00"

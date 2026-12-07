@@ -129,7 +129,8 @@ def render(store=None) -> None:
     theme.section(
         "📂  Open positions",
         "Same columns running or stopped — symbol, quantity, value (qty×avg), "
-        "avg cost, market value (qty×latest mark), TP, SL, potential win/loss",
+        "avg cost, market value (qty×latest mark), unrealized P&L, TP, SL, "
+        "potential win/loss",
     )
     if position_rows:
         st.dataframe(pd.DataFrame(position_rows), width="stretch",
