@@ -317,3 +317,16 @@ def test_allocation_figure_customdata():
     assert trace.customdata[0][2] == 2500.0
     assert "Qty" in trace.hovertemplate
     assert "Value" in trace.hovertemplate
+
+
+def test_live_trading_nav_wires_allocation():
+    """Trading nav mounts present.render; that path must call the donut."""
+    import inspect
+
+    from marketmind.cockpit import app
+    from marketmind.cockpit.tabs import present
+    from marketmind.cockpit.tabs.trading import _render_allocation
+
+    assert app.MODES["Trading"] is present.render
+    assert present._render_allocation is _render_allocation
+    assert "_render_allocation" in inspect.getsource(present.render)

@@ -11,7 +11,7 @@ from marketmind.cockpit.state import (
     sync_status,
 )
 from marketmind.cockpit.tabs.overview import _orders_table
-from marketmind.cockpit.tabs.trading import _diagnosis
+from marketmind.cockpit.tabs.trading import _diagnosis, _render_allocation
 from marketmind.journal import allocation_of
 
 
@@ -141,3 +141,8 @@ def render(store=None) -> None:
         _orders_table(recent, currency)
         if recent:
             st.caption("Latest orders on record. The full list is in the Journal.")
+
+    # Live Trading nav mounts this module (not trading.render). Keep the
+    # Allocation-by-stock Plotly donut on the page Badre actually opens.
+    # Stopped algo → journal open longs + split cash; running → live IBKR.
+    _render_allocation(state, journal, currency)
