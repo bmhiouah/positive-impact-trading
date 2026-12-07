@@ -15,7 +15,8 @@ import streamlit as st
 from marketmind import config
 from marketmind.cockpit import theme
 from marketmind.cockpit.state import (
-    get_journal, get_market, get_state, start_algo, stop_algo, sync_status,
+    get_journal, get_market, get_state, get_store, start_algo, stop_algo,
+    sync_status,
 )
 
 
@@ -142,10 +143,16 @@ def _holdings_from_journal(journal) -> List[Dict[str, Any]]:
     rows = []
     for trade in journal.open_trades():
         qty = float(trade.get("quantity") or 0.0)
-        px = float(trade.get("entry_price") or trade.get("reference_price") or 0.0)
+        # MKT brackets store entry_price=0 until fill — use reference then.
+        px = float(
+            _positive_float(trade.get("entry_price"))
+            or _positive_float(trade.get("reference_price"))
+            or 0.0
+        )
         rows.append({
             "symbol": trade["symbol"],
             "position": qty,
+            "avg_cost": px,
             "market_value": qty * px,
         })
     return rows
@@ -195,11 +202,84 @@ def _as_float(value: Any) -> Optional[float]:
         return None
 
 
+def _positive_float(value: Any) -> Optional[float]:
+    """Finite price/qty strictly greater than zero (0 is missing, not free)."""
+    number = _as_float(value)
+    if number is None or number <= 0:
+        return None
+    return number
+
+
+def _journal_avg_cost(trade: Dict[str, Any]) -> Optional[float]:
+    """Avg cost from the journal — skip MKT placeholder entry_price=0.0."""
+    return (
+        _positive_float(trade.get("entry_price"))
+        or _positive_float(trade.get("reference_price"))
+    )
+
+
+def _mark_from_quote(quote: Dict[str, Any]) -> Optional[float]:
+    """Best available mark from a stored quote row."""
+    last = _positive_float(quote.get("last"))
+    if last is not None:
+        return last
+    bid = _positive_float(quote.get("bid"))
+    ask = _positive_float(quote.get("ask"))
+    if bid is not None and ask is not None:
+        return (bid + ask) / 2.0
+    if bid is not None:
+        return bid
+    if ask is not None:
+        return ask
+    return _positive_float(quote.get("close"))
+
+
+def mark_prices_from_store(store) -> Dict[str, float]:
+    """Latest mark per symbol from market_quotes (then bar close gaps)."""
+    out: Dict[str, float] = {}
+    if store is None:
+        return out
+    try:
+        for quote in store.get_latest_quotes():
+            symbol = str(quote.get("symbol") or "")
+            px = _mark_from_quote(quote)
+            if symbol and px is not None:
+                out[symbol] = px
+    except Exception:  # noqa: BLE001 - table stays usable without quotes
+        pass
+    return out
+
+
+def _resolve_mark_price(
+    symbol: str,
+    live: Optional[Dict[str, Any]],
+    mark_prices: Optional[Dict[str, float]],
+    avg_cost: Optional[float],
+) -> Optional[float]:
+    """qty×mark Market value source: live tick, stored quote, else avg cost."""
+    if live is not None:
+        mp = _positive_float(live.get("market_price"))
+        if mp is not None:
+            return mp
+        mv = _as_float(live.get("market_value"))
+        qty = _positive_float(live.get("position"))
+        if mv is not None and qty is not None:
+            implied = mv / qty
+            if implied > 0:
+                return implied
+    if mark_prices:
+        px = _positive_float(mark_prices.get(symbol))
+        if px is not None:
+            return px
+    return avg_cost
+
+
 def _open_position_row(
     *,
     symbol: str,
     quantity: float,
     avg_cost: Optional[float],
+    mark_price: Optional[float],
     take_profit: Optional[float],
     stop_loss: Optional[float],
     currency: str,
@@ -210,6 +290,11 @@ def _open_position_row(
         if avg_cost is not None and quantity > 0
         else None
     )
+    market_value = (
+        quantity * mark_price
+        if mark_price is not None and quantity > 0
+        else None
+    )
     potential_win = None
     potential_loss = None
     if avg_cost is not None and quantity > 0:
@@ -217,13 +302,12 @@ def _open_position_row(
             potential_win = (take_profit - avg_cost) * quantity
         if stop_loss is not None:
             potential_loss = (avg_cost - stop_loss) * quantity
-    # Value and Market value both use qty×avg cost so running/stopped match.
     return {
         "Symbol": symbol,
         "Quantity": f"{quantity:,.0f}",
         "Value": theme.money_or_dash(cost_basis, currency),
         "Avg cost": theme.money_or_dash(avg_cost, currency),
-        "Market value": theme.money_or_dash(cost_basis, currency),
+        "Market value": theme.money_or_dash(market_value, currency),
         "TP": theme.money_or_dash(take_profit, currency),
         "SL": theme.money_or_dash(stop_loss, currency),
         "Potential win": theme.money_or_dash(potential_win, currency),
@@ -236,16 +320,19 @@ def open_position_rows(
     live_positions: Optional[List[Dict[str, Any]]] = None,
     *,
     currency: str = "USD",
+    mark_prices: Optional[Dict[str, float]] = None,
 ) -> List[Dict[str, str]]:
     """Open positions table — identical columns/formulas running or stopped.
 
-    Columns: Symbol, Quantity, Value, Avg cost, Market value (qty×avg cost),
-    TP, SL, Potential win (if TP hit), Potential loss (if SL hit).
+    Columns: Symbol, Quantity, Value (qty×avg), Avg cost, Market value
+    (qty×latest mark), TP, SL, Potential win/loss.
 
     One code path always: journal open brackets define the rows and TP/SL.
     When live IBKR longs exist for a symbol, qty and avg cost overlay the
-    journal figures. Live-only longs (no journal row) still appear with the
-    same columns. Empty live after Start Algo does not wipe journal rows.
+    journal figures. Market value prefers live market_price, else stored
+    quotes in ``mark_prices``, else avg cost. Empty live after Start Algo
+    does not wipe journal rows. MKT ``entry_price=0`` falls back to
+    ``reference_price`` so stopped rows are not all zeros.
     """
     live_by_symbol = {
         str(pos.get("symbol") or "?"): pos
@@ -261,24 +348,22 @@ def open_position_rows(
             continue
         symbol = str(trade["symbol"])
         seen.add(symbol)
-        entry = trade.get("entry_price")
-        if entry is None:
-            entry = trade.get("reference_price")
+        journal_avg = _journal_avg_cost(trade)
         live = live_by_symbol.get(symbol)
         if live is not None:
             qty = float(live.get("position") or qty_journal)
-            avg = _as_float(live.get("avg_cost"))
-            if avg is None:
-                avg = _as_float(entry)
+            avg = _positive_float(live.get("avg_cost")) or journal_avg
         else:
             qty = qty_journal
-            avg = _as_float(entry)
+            avg = journal_avg
+        mark = _resolve_mark_price(symbol, live, mark_prices, avg)
         rows.append(_open_position_row(
             symbol=symbol,
             quantity=qty,
             avg_cost=avg,
-            take_profit=_as_float(trade.get("take_profit_price")),
-            stop_loss=_as_float(trade.get("stop_loss_price")),
+            mark_price=mark,
+            take_profit=_positive_float(trade.get("take_profit_price")),
+            stop_loss=_positive_float(trade.get("stop_loss_price")),
             currency=currency,
         ))
 
@@ -289,12 +374,15 @@ def open_position_rows(
         if qty <= 0:
             continue
         br = brackets.get(symbol, {})
+        avg = _positive_float(pos.get("avg_cost"))
+        mark = _resolve_mark_price(symbol, pos, mark_prices, avg)
         rows.append(_open_position_row(
             symbol=symbol,
             quantity=qty,
-            avg_cost=_as_float(pos.get("avg_cost")),
-            take_profit=_as_float(br.get("take_profit_price")),
-            stop_loss=_as_float(br.get("stop_loss_price")),
+            avg_cost=avg,
+            mark_price=mark,
+            take_profit=_positive_float(br.get("take_profit_price")),
+            stop_loss=_positive_float(br.get("stop_loss_price")),
             currency=currency,
         ))
     return rows
@@ -537,8 +625,11 @@ def render(store=None) -> None:
                             "Brackets appear here once approved.")
         with right:
             st.markdown("**Open long positions**")
+            marks = mark_prices_from_store(get_store())
             rows = open_position_rows(
-                journal, live_positions, currency=currency)
+                journal, live_positions, currency=currency,
+                mark_prices=marks,
+            )
             if rows:
                 st.dataframe(pd.DataFrame(rows), width="stretch",
                              hide_index=True)
@@ -547,10 +638,13 @@ def render(store=None) -> None:
     else:
         theme.section(
             "Open positions",
-            "Symbol, quantity, value, avg cost, market value (qty×avg cost), "
-            "TP, SL, potential win/loss",
+            "Symbol, quantity, value (qty×avg), avg cost, market value "
+            "(qty×latest mark), TP, SL, potential win/loss",
         )
-        rows = open_position_rows(journal, None, currency=currency)
+        marks = mark_prices_from_store(get_store())
+        rows = open_position_rows(
+            journal, None, currency=currency, mark_prices=marks,
+        )
         if rows:
             st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
             st.caption(

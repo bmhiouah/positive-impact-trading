@@ -7,12 +7,12 @@ import streamlit as st
 
 from marketmind.cockpit import theme
 from marketmind.cockpit.state import (
-    get_journal, get_market, get_state, refresh_snapshot, start_algo, stop_algo,
-    sync_status,
+    get_journal, get_market, get_state, get_store, refresh_snapshot,
+    start_algo, stop_algo, sync_status,
 )
 from marketmind.cockpit.tabs.overview import _orders_table
 from marketmind.cockpit.tabs.trading import (
-    _diagnosis, _render_allocation, open_position_rows,
+    _diagnosis, _render_allocation, mark_prices_from_store, open_position_rows,
 )
 from marketmind.journal import allocation_of
 
@@ -96,6 +96,7 @@ def render(store=None) -> None:
     # falls back to journal so open positions / cards do not wipe to zero.
     position_rows = open_position_rows(
         journal, live_positions, currency=currency,
+        mark_prices=mark_prices_from_store(get_store()),
     )
 
     cash = theme.money(split.cash, currency) if split else "—"
@@ -127,8 +128,8 @@ def render(store=None) -> None:
 
     theme.section(
         "📂  Open positions",
-        "Same columns running or stopped — symbol, quantity, value, avg cost, "
-        "market value (qty×avg cost), TP, SL, potential win/loss",
+        "Same columns running or stopped — symbol, quantity, value (qty×avg), "
+        "avg cost, market value (qty×latest mark), TP, SL, potential win/loss",
     )
     if position_rows:
         st.dataframe(pd.DataFrame(position_rows), width="stretch",
