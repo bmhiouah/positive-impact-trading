@@ -249,7 +249,7 @@ def _asset_label(symbol: str) -> str:
 
 
 def _render_compare(store, symbols, coverage) -> None:
-    """Primary Strategies view: ranked strategy × asset return / vol / Sharpe."""
+    """Primary Strategies view: flat ranked strategy × asset metrics table."""
     theme.section(
         "⚖️  Catalogue performance",
         "Every strategy × asset, ranked by Sharpe — best at the top",
@@ -301,12 +301,16 @@ def _render_compare(store, symbols, coverage) -> None:
         "Strategy": row["strategy_name"],
         "Asset": row["symbol"],
         "Kind": row["asset_kind"],
+        "Gain": (theme.pct(row["total_gain"] * 100, signed=False)
+                 if row.get("total_gain") is not None else "—"),
+        "Loss": (theme.pct(row["total_loss"] * 100, signed=False)
+                 if row.get("total_loss") is not None else "—"),
         "Return": (theme.pct(row["return"] * 100)
                    if row["return"] is not None else "—"),
-        "Volatility": (theme.pct(row["volatility"] * 100, signed=False)
-                       if row["volatility"] is not None else "—"),
         "Sharpe": (f"{row['sharpe']:.2f}"
                    if row["sharpe"] is not None else "—"),
+        "Volatility": (theme.pct(row["volatility"] * 100, signed=False)
+                       if row["volatility"] is not None else "—"),
         "Days long": row["days_long"],
         "Sessions": row["sessions_used"],
         "Last bar": row["last_bar"],
@@ -330,57 +334,10 @@ def _render_compare(store, symbols, coverage) -> None:
         f"{result['count']} pairs · {horizon_key} = last {sessions} sessions "
         f"ending at each asset's last local bar"
         + (f" (latest {result['last_bar']})" if result.get("last_bar") else "")
-        + ". Long-only study returns: asset day return when the rule is BUY, "
-        "else flat. No commissions, size, stop or compliance block."
+        + ". Gain / Loss = sum of up / |down| days while long. Long-only study "
+        "returns: asset day return when the rule is BUY, else flat. No "
+        "commissions, size, stop or compliance block."
     )
-
-    theme.section(
-        "🔎  Drill-down",
-        "Expand a strategy × asset × horizon for the backtest breakdown",
-    )
-    for index, row in enumerate(rows):
-        title = (
-            f"#{index + 1}  "
-            f"{strategy_catalog.pair_label(row, horizon_key)}"
-        )
-        with st.expander(title, expanded=False):
-            theme.card_row([
-                theme.card(
-                    "Total gain",
-                    (theme.pct(row["total_gain"] * 100, signed=False)
-                     if row.get("total_gain") is not None else "—"),
-                    "Sum of up days while long",
-                    tone="up" if (row.get("total_gain") or 0) > 0 else "mute",
-                ),
-                theme.card(
-                    "Total loss",
-                    (theme.pct(row["total_loss"] * 100, signed=False)
-                     if row.get("total_loss") is not None else "—"),
-                    "Sum of |down days| while long",
-                    tone="down" if (row.get("total_loss") or 0) > 0 else "mute",
-                ),
-                theme.card(
-                    "Return",
-                    (theme.pct(row["return"] * 100)
-                     if row["return"] is not None else "—"),
-                    f"{row['first_bar']} → {row['last_bar']}",
-                    tone=theme.tone_of(row["return"]),
-                ),
-                theme.card(
-                    "Sharpe",
-                    (f"{row['sharpe']:.2f}"
-                     if row["sharpe"] is not None else "—"),
-                    "Annualised from daily study returns",
-                    tone=theme.tone_of(row["sharpe"]),
-                ),
-                theme.card(
-                    "Volatility",
-                    (theme.pct(row["volatility"] * 100, signed=False)
-                     if row["volatility"] is not None else "—"),
-                    f"{row['days_long']} days long · "
-                    f"{row['sessions_used']} sessions",
-                ),
-            ])
 
     theme.callout(
         "When the algo runs it sends the <b>live rule from the contest</b>. "
