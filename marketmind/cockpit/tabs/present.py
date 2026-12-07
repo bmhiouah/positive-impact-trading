@@ -97,6 +97,7 @@ def render(store=None) -> None:
     position_rows = open_position_rows(
         journal, live_positions, currency=currency,
         mark_prices=mark_prices_from_store(get_store()),
+        include_unrealized_pnl=bool(state.algo_running),
     )
 
     cash = theme.money(split.cash, currency) if split else "—"
@@ -128,17 +129,17 @@ def render(store=None) -> None:
 
     theme.section(
         "📂  Open positions",
-        "Same columns running or stopped — symbol, quantity, value (qty×avg), "
-        "avg cost, market value (qty×latest mark), unrealized P&L, TP, SL, "
-        "potential win/loss",
+        "Symbol, quantity, value (qty×avg), avg cost, market value "
+        "(qty×latest mark), TP, SL, potential win/loss"
+        + (", unrealized P&L while the algo is running" if state.algo_running else ""),
     )
     if position_rows:
         st.dataframe(pd.DataFrame(position_rows), width="stretch",
                      hide_index=True)
         if not state.algo_running:
             st.caption(
-                "Algo is stopped. Same table as while running; resting TP/SL "
-                "orders stay at IBKR."
+                "Algo is stopped. Unrealized P&L is hidden until Start Algo; "
+                "resting TP/SL orders stay at IBKR."
             )
     else:
         theme.empty("Flat", "No open long position.")
