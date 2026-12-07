@@ -215,6 +215,74 @@ def test_replay_uses_only_past_data_and_reports_forward_returns(lab, store) -> N
         strategy_catalog.run("unknown", ["AAPL"], store)
 
 
+def test_compare_catalogue_ranks_strategy_asset_by_sharpe(lab, store) -> None:
+    """Ranking table: last N local sessions, Sharpe-best first, 1M default."""
+    from marketmind.compliance.rules import WHITELISTED_ETFS
+
+    universe, market = lab
+    market.sync(FakeAdapter(bars=280), symbols=["AAPL", "MSFT"])
+    # Impact ETF treated as index in the asset selector labels.
+    etf = next(iter(WHITELISTED_ETFS)) if WHITELISTED_ETFS else "SPUS"
+    market.sync(FakeAdapter(bars=280), symbols=[etf])
+
+    assert strategy_catalog.DEFAULT_COMPARE_HORIZON == "1M"
+    assert [key for key, _s, _l in strategy_catalog.COMPARE_HORIZONS] == [
+        "1M", "3M", "6M",
+    ]
+    assert strategy_catalog.compare_horizon_sessions("1M") == 21
+    assert strategy_catalog.compare_horizon_sessions("3M") == 63
+    assert strategy_catalog.compare_horizon_sessions("6M") == 126
+    assert strategy_catalog.asset_kind("AAPL") == "stock"
+    assert strategy_catalog.asset_kind(etf) == "index"
+
+    result = strategy_catalog.compare_catalogue(
+        store, ["AAPL", "MSFT", etf],
+        sessions=strategy_catalog.compare_horizon_sessions("1M"),
+    )
+    assert result["sessions"] == 21
+    assert result["count"] > 0
+    assert result["last_bar"] is not None
+    rows = result["rows"]
+    # Every replayable strategy × each synced asset with history.
+    expected_pairs = len(strategy_catalog.replayable_keys()) * 3
+    assert len(rows) == expected_pairs
+    assert all(
+        {"return", "volatility", "sharpe", "total_gain", "total_loss",
+         "symbol", "strategy"} <= set(r)
+        for r in rows
+    )
+    # Ends at newest available bars for each symbol.
+    assert all(r["sessions_used"] <= 21 for r in rows)
+    assert all(r["sessions_requested"] == 21 for r in rows)
+    assert all(r["total_gain"] is not None and r["total_gain"] >= 0 for r in rows)
+    assert all(r["total_loss"] is not None and r["total_loss"] >= 0 for r in rows)
+
+    sharpes = [r["sharpe"] for r in rows]
+    measurable = [s for s in sharpes if s is not None]
+    assert measurable == sorted(measurable, reverse=True)
+    # Missing Sharpe sorts after real values.
+    none_indexes = [i for i, s in enumerate(sharpes) if s is None]
+    if none_indexes and measurable:
+        assert min(none_indexes) >= len(measurable)
+
+    top = rows[0]
+    assert "×" in strategy_catalog.pair_label(top, "6M")
+    assert top["symbol"] in strategy_catalog.pair_label(top, "1M")
+    assert "6 months" in strategy_catalog.pair_label(top, "6M")
+
+    filtered = strategy_catalog.compare_catalogue(
+        store, ["AAPL", "MSFT", etf], sessions=21, asset="AAPL",
+    )
+    assert filtered["count"] == len(strategy_catalog.replayable_keys())
+    assert {r["symbol"] for r in filtered["rows"]} == {"AAPL"}
+
+    longer = strategy_catalog.compare_catalogue(
+        store, ["AAPL"], sessions=63,
+    )
+    assert longer["sessions"] == 63
+    assert all(r["sessions_used"] <= 63 for r in longer["rows"])
+
+
 # --- Honest P&L -------------------------------------------------------------
 
 def _snap(net: float, *, gross: float = 0.0, realized: float = 0.0,

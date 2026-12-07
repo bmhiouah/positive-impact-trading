@@ -168,6 +168,11 @@ bars change.
 runnable and why the others are not. `replay()` walks a rule over past bars
 using only data available on each date — explicitly **not** a full backtest.
 
+The Strategies tab’s primary compare view is `compare_catalogue()`: every
+replayable strategy × asset ranked by Sharpe over the last 1 / 3 / 6 months of
+**local** bars (window ends on each symbol’s newest available bar). Expand a
+row for total gain, total loss, return, Sharpe and volatility.
+
 No strategy emits a SELL. The runner sells only to close a long it already holds.
 
 ## Journal and honest P&L

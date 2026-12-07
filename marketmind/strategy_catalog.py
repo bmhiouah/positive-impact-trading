@@ -13,6 +13,7 @@ The other rules stay here so they can be studied. The runner does not send them.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -20,11 +21,27 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from marketmind import config
-from marketmind.compliance.rules import is_debt_ratio_compliant, is_excluded_sector
+from marketmind.compliance.rules import (
+    WHITELISTED_ETFS,
+    is_debt_ratio_compliant,
+    is_excluded_sector,
+)
 from marketmind.data.storage import DataStore
 from marketmind import momentum as momentum_book
 
 logger = logging.getLogger(__name__)
+
+# Ranking-table windows: most recent N sessions ending at each symbol's last
+# available bar (not a fixed calendar month).
+COMPARE_HORIZONS: tuple[tuple[str, int, str], ...] = (
+    ("1M", 21, "1 month"),
+    ("3M", 63, "3 months"),
+    ("6M", 126, "6 months"),
+)
+DEFAULT_COMPARE_HORIZON = "1M"
+_SESSIONS_PER_YEAR = 252
+_COMPARE_HORIZON_BY_KEY = {key: (sessions, label)
+                          for key, sessions, label in COMPARE_HORIZONS}
 
 
 @dataclass(frozen=True)
@@ -409,4 +426,162 @@ def replay(key: str, symbol: str, store: DataStore,
         "worst": float(np.min(measured)) if measured else None,
         "prices": [{"date": data["dates"][i], "close": float(close[i])}
                    for i in range(start, n)],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Catalogue performance compare — strategy × asset ranking
+# ---------------------------------------------------------------------------
+
+def compare_horizon_sessions(key: str = DEFAULT_COMPARE_HORIZON) -> int:
+    """Trading sessions for a ranking-table horizon key (default ``1M`` → 21)."""
+    item = _COMPARE_HORIZON_BY_KEY.get(key)
+    if item is None:
+        item = _COMPARE_HORIZON_BY_KEY[DEFAULT_COMPARE_HORIZON]
+    return int(item[0])
+
+
+def compare_horizon_label(key: str = DEFAULT_COMPARE_HORIZON) -> str:
+    item = _COMPARE_HORIZON_BY_KEY.get(key)
+    if item is None:
+        item = _COMPARE_HORIZON_BY_KEY[DEFAULT_COMPARE_HORIZON]
+    return item[1]
+
+
+def asset_kind(symbol: str) -> str:
+    """``index`` for impact ETF/index trackers, otherwise ``stock``."""
+    return "index" if symbol in WHITELISTED_ETFS else "stock"
+
+
+def _window_metrics(returns: List[float]) -> Dict[str, Optional[float]]:
+    """Return / vol / Sharpe plus summed up-days and down-days in the window."""
+    empty = {
+        "return": None, "volatility": None, "sharpe": None,
+        "total_gain": None, "total_loss": None,
+    }
+    if not returns:
+        return empty
+    arr = np.asarray(returns, dtype=float)
+    total = float(np.prod(1.0 + arr) - 1.0)
+    # Sum of positive day returns / magnitude of negative day returns (flat=0).
+    total_gain = float(arr[arr > 0].sum()) if np.any(arr > 0) else 0.0
+    total_loss = float((-arr[arr < 0]).sum()) if np.any(arr < 0) else 0.0
+    if len(arr) < 2:
+        return {
+            "return": total, "volatility": 0.0, "sharpe": None,
+            "total_gain": total_gain, "total_loss": total_loss,
+        }
+    std = float(arr.std(ddof=1))
+    mean = float(arr.mean())
+    vol = std * math.sqrt(_SESSIONS_PER_YEAR)
+    sharpe = ((mean / std) * math.sqrt(_SESSIONS_PER_YEAR)
+              if std > 1e-12 else None)
+    return {
+        "return": total, "volatility": vol, "sharpe": sharpe,
+        "total_gain": total_gain, "total_loss": total_loss,
+    }
+
+
+def _pair_performance(key: str, symbol: str, store: DataStore,
+                      sessions: int) -> Optional[Dict[str, Any]]:
+    """One strategy × asset over the most recent ``sessions`` local bars."""
+    rule = _RULES_AT.get(key)
+    spec = _BY_KEY.get(key)
+    if rule is None or spec is None:
+        return None
+    # Warmup before the window so rules with long min_bars can evaluate.
+    need = max(int(sessions) + spec.min_bars + 5, int(sessions) + 2)
+    data = _closes(store, symbol, limit=min(800, need + 50))
+    if data is None:
+        return None
+    close = data["close"]
+    n = len(close)
+    if n < 2:
+        return None
+    window = min(int(sessions), n - 1)
+    start = n - window
+    last_bar = data["dates"][n - 1]
+    first_bar = data["dates"][start]
+    daily: List[float] = []
+    days_long = 0
+    for i in range(start, n):
+        verdict = rule(data, i)
+        if verdict is None:
+            continue
+        if verdict:
+            daily.append(float(close[i] / close[i - 1] - 1.0))
+            days_long += 1
+        else:
+            daily.append(0.0)
+    if not daily:
+        return None
+    metrics = _window_metrics(daily)
+    return {
+        "strategy": key,
+        "strategy_name": spec.name,
+        "family": spec.family,
+        "live": spec.live,
+        "symbol": symbol,
+        "asset_kind": asset_kind(symbol),
+        "sessions_requested": int(sessions),
+        "sessions_used": len(daily),
+        "days_long": days_long,
+        "first_bar": first_bar,
+        "last_bar": last_bar,
+        "return": metrics["return"],
+        "volatility": metrics["volatility"],
+        "sharpe": metrics["sharpe"],
+        "total_gain": metrics["total_gain"],
+        "total_loss": metrics["total_loss"],
+    }
+
+
+def pair_label(row: Dict[str, Any], horizon_key: str) -> str:
+    """Human label for a ranking row, e.g. ``Golden cross × AAPL × 6 months``."""
+    horizon = compare_horizon_label(horizon_key)
+    return f"{row['strategy_name']} × {row['symbol']} × {horizon}"
+
+
+def compare_catalogue(
+    store: DataStore,
+    symbols: List[str],
+    *,
+    sessions: int = 21,
+    asset: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Rank every replayable strategy × asset by Sharpe (best first).
+
+    The evaluation window is the most recent ``sessions`` bars that actually
+    exist for each symbol, ending on that symbol's last available bar date —
+    not a fixed calendar month.
+    """
+    chosen = [asset] if asset else list(symbols)
+    rows: List[Dict[str, Any]] = []
+    for symbol in chosen:
+        for key in replayable_keys():
+            row = _pair_performance(key, symbol, store, sessions)
+            if row is not None:
+                rows.append(row)
+
+    def _rank_key(row: Dict[str, Any]):
+        sharpe = row.get("sharpe")
+        total = row.get("return")
+        # Best Sharpe on top; missing Sharpe sorts last; ties break on return.
+        return (
+            sharpe is None,
+            -(sharpe if sharpe is not None else 0.0),
+            total is None,
+            -(total if total is not None else 0.0),
+            row["strategy_name"],
+            row["symbol"],
+        )
+
+    rows.sort(key=_rank_key)
+    last_bars = sorted({row["last_bar"] for row in rows})
+    return {
+        "sessions": int(sessions),
+        "asset": asset,
+        "count": len(rows),
+        "last_bar": last_bars[-1] if last_bars else None,
+        "rows": rows,
     }
