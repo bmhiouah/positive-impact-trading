@@ -236,7 +236,7 @@ def test_pnl_breakdown_separates_interest_from_trading(store) -> None:
 
     assert pnl.currency == "EUR"
     assert pnl.total_change == pytest.approx(56.45)
-    assert pnl.trading_pnl == 0.0
+    assert pnl.trading_pnl == pytest.approx(0.0, abs=1e-6)
     assert pnl.interest_and_other == pytest.approx(56.45)
     assert pnl.accrued_cash == pytest.approx(221.35)
     assert pnl.trades_count == 0

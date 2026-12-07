@@ -8,7 +8,7 @@ import pytest
 
 from marketmind.data import DataStore
 from marketmind.data.models import AccountSnapshot
-from marketmind.journal import PaperJournal, allocation_of
+from marketmind.journal import PaperJournal, allocation_of, interest_from_accrued
 
 
 def _snap(net: float, cash: float, gross: float = 0.0,
@@ -55,8 +55,8 @@ def test_idle_cash_records_positive_interest_not_debit(journal) -> None:
         timestamp_utc=datetime.now(timezone.utc),
         account_id="DUR251791",
         net_liquidation=1_001_470.70,
-        total_cash_value=1_001_470.70,
-        cash_balance=1_001_470.70,
+        total_cash_value=1_001_305.80,
+        cash_balance=1_001_305.80,
         gross_position_value=0.0,
         accrued_cash=164.90,
         currency="EUR",
@@ -92,6 +92,7 @@ def test_daily_row_keeps_baseline_currency_against_usd_glitch(journal) -> None:
         net_liquidation=1_001_470.70,
         total_cash_value=1_001_470.70,
         cash_balance=1_001_470.70,
+        accrued_cash=164.90,
         currency="EUR",
     ))
     # Economics are EUR credit interest; only the currency tag is poisoned.
@@ -112,6 +113,93 @@ def test_daily_row_keeps_baseline_currency_against_usd_glitch(journal) -> None:
     assert row["accrued_cash"] == pytest.approx(221.35)
     assert row["interest_pnl"] == pytest.approx(56.45)
     assert row["interest_pnl"] > 0
+
+
+def test_fx_residual_cannot_fake_debit_interest_when_accrued_grew(journal) -> None:
+    """Last-day bug: ΔNetLiq − Unrealized dumps FX into interest.
+
+    Live Dec-7 shape: BASE cash still huge, AccruedCash still a net credit vs
+    baseline, but Unrealized understates the NetLiq drop so the old residual
+    went to about −€3,400. Interest must follow AccruedCash instead.
+    """
+    journal.ensure_baseline(AccountSnapshot(
+        timestamp_utc=datetime.now(timezone.utc),
+        account_id="DUR251791",
+        net_liquidation=1_001_470.70,
+        total_cash_value=1_001_305.80,
+        cash_balance=1_001_305.80,
+        gross_position_value=0.0,
+        accrued_cash=164.90,
+        currency="EUR",
+    ))
+    # NetLiq down hard; unrealized only explains part of it (FX gap); AccruedCash
+    # still above the opening balance (EUR credit dominates the BASE net).
+    poisoned = AccountSnapshot(
+        timestamp_utc=datetime.now(timezone.utc),
+        account_id="DUR251791",
+        net_liquidation=990_934.5768,
+        total_cash_value=735_994.41,
+        cash_balance=735_994.41,
+        gross_position_value=254_901.24,
+        realized_pnl=0.0,
+        unrealized_pnl=-7_114.62,
+        accrued_cash=1_649.58,
+        currency="EUR",
+    )
+    journal.record(poisoned)
+    row = journal.latest()
+    assert row["cash"] > 0
+    old_residual = (
+        (990_934.5768 - 1_001_470.70) - (-7_114.62)
+    )
+    assert old_residual < 0  # the residual formula still goes negative
+    assert row["interest_pnl"] == pytest.approx(1_649.58 - 164.90)
+    assert row["interest_pnl"] > 0
+    assert row["trading_pnl"] + row["interest_pnl"] == pytest.approx(
+        row["pnl_vs_original"]
+    )
+    pnl = journal.pnl_breakdown(poisoned)
+    assert pnl.interest_and_other > 0
+    # Explicit guard: cash on hand + AccruedCash not below baseline ⇒ no debit.
+    assert row["cash"] > 0 and row["accrued_cash"] >= 164.90
+    assert interest_from_accrued(row["accrued_cash"], 164.90) >= 0
+
+
+def test_accrued_decline_documents_true_ibkr_debit_with_base_cash(journal) -> None:
+    """BASE cash > 0 can still see debit interest when a currency sleeve is short.
+
+    Live paper book: EUR CashBalance ≫ 0, USD CashBalance ≈ −€290k funding USD
+    stocks, BASE AccruedCash ≈ EUR credit + USD debit. When the debit sleeve
+    wins, AccruedCash falls and interest_pnl is allowed to go negative.
+    """
+    journal.ensure_baseline(AccountSnapshot(
+        timestamp_utc=datetime.now(timezone.utc),
+        account_id="DUR251791",
+        net_liquidation=1_001_470.70,
+        total_cash_value=1_001_305.80,
+        cash_balance=1_001_305.80,
+        accrued_cash=164.90,
+        currency="EUR",
+    ))
+    journal.record(AccountSnapshot(
+        timestamp_utc=datetime.now(timezone.utc),
+        account_id="DUR251791",
+        net_liquidation=990_934.5768,
+        total_cash_value=735_994.41,
+        cash_balance=735_994.41,
+        gross_position_value=254_901.24,
+        realized_pnl=0.0,
+        unrealized_pnl=-7_114.62,
+        accrued_cash=38.9288033,  # BASE net after USD debit interest
+        currency="EUR",
+    ))
+    row = journal.latest()
+    assert row["cash"] > 0
+    assert row["interest_pnl"] == pytest.approx(38.9288033 - 164.90)
+    assert row["interest_pnl"] < 0  # true IBKR debit case, not an FX residual
+    # Must not revive the −€3,400 NetLiq-residual figure.
+    assert row["interest_pnl"] > -200
+    assert interest_from_accrued(38.9288033, 164.90) < 0
 
 
 def test_baseline_is_written_once_and_never_overwritten(journal) -> None:
