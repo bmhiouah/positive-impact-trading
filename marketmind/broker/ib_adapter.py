@@ -1094,12 +1094,16 @@ class IBKRAdapter:
                 stop, stop_loss.orderId, target_level, target.orderId,
             )
             status = await self._await_status(parent_trade, errors, "entry")
+            # MarketOrder.lmtPrice is 0.0 — treat as unknown so the journal
+            # keeps reference_price as the stopped-path avg-cost fallback.
+            raw_entry = _maybe_num(getattr(parent, "lmtPrice", None))
+            entry_price = raw_entry if raw_entry and raw_entry > 0 else None
             return {
                 "order_id": parent.orderId,
                 "perm_id": parent_trade.order.permId,
                 "status": status,
                 "entry_type": parent.orderType,
-                "entry_price": _maybe_num(getattr(parent, "lmtPrice", None)),
+                "entry_price": entry_price,
                 "reference_price": reference,
                 "take_profit_order_id": target.orderId,
                 "take_profit_price": target_level,
@@ -1243,6 +1247,157 @@ class IBKRAdapter:
             return False
 
         return bool(self._submit(_modify, timeout=self._op_timeout))
+
+    async def _place_take_profit_on_loop(
+        self,
+        symbol: str,
+        quantity: float,
+        target_price: float,
+        stop_order_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Place a GTC take-profit sell and OCA-link it to an existing stop."""
+        ib = self._require_ib()
+        contract = self._stock(symbol)
+        await ib.qualifyContractsAsync(contract)
+        if not contract.conId:
+            raise RuntimeError(f"unknown contract {symbol}")
+        level = round(float(target_price), 2)
+        if level <= 0:
+            raise ValueError(f"invalid take-profit {target_price!r}")
+
+        stop_trade = None
+        if stop_order_id is not None:
+            for trade in list(ib.openTrades()):
+                if trade.order.orderId == int(stop_order_id) and not trade.isDone():
+                    stop_trade = trade
+                    break
+            if stop_trade is None:
+                # Fall back to symbol match when the journal id is stale.
+                for trade in list(ib.openTrades()):
+                    if (
+                        getattr(trade.contract, "symbol", None) == symbol
+                        and trade.order.action == "SELL"
+                        and trade.order.orderType in {"STP", "STP LMT", "TRAIL"}
+                        and not trade.isDone()
+                    ):
+                        stop_trade = trade
+                        break
+
+        oca_group = ""
+        # IB rejects a new OCA member whose ocaType differs from the group's.
+        oca_type = 1
+        if stop_trade is not None:
+            oca_group = str(getattr(stop_trade.order, "ocaGroup", "") or "")
+            existing_type = int(getattr(stop_trade.order, "ocaType", 0) or 0)
+            if existing_type > 0:
+                oca_type = existing_type
+        if not oca_group:
+            oca_group = f"mm-repair-{ib.client.getReqId()}"
+            if stop_trade is not None:
+                stop_trade.order.ocaGroup = oca_group
+                stop_trade.order.ocaType = oca_type
+                stop_trade.order.tif = "GTC"
+                clean_legacy_order_fields(stop_trade.order)
+                ib.placeOrder(stop_trade.contract, stop_trade.order)
+
+        target = LimitOrder("SELL", float(quantity), level)
+        target.orderId = ib.client.getReqId()
+        target.transmit = True
+        target.tif = "GTC"
+        target.outsideRth = False
+        target.ocaGroup = oca_group
+        target.ocaType = oca_type
+        clean_legacy_order_fields(target)
+        if self._account:
+            target.account = self._account
+
+        errors: List[tuple[int, str]] = []
+
+        def on_error(_req_id, code, message, _contract):
+            errors.append((int(code), str(message)))
+
+        ib.errorEvent += on_error
+        try:
+            trade = ib.placeOrder(contract, target)
+            try:
+                status = await self._await_status(trade, errors, "take-profit")
+            except RuntimeError as exc:
+                # If OCA still mismatches, cancel the resting stop and place a
+                # fresh TP+SL pair that shares one OCA group (brief uncovered
+                # window is preferable to a naked long with no take-profit).
+                if "OCA" not in str(exc) or stop_trade is None:
+                    raise
+                logger.warning(
+                    "OCA mismatch for %s — recreating TP+SL pair: %s",
+                    symbol, exc,
+                )
+                stop_price = float(
+                    getattr(stop_trade.order, "auxPrice", 0.0) or 0.0
+                )
+                if stop_price <= 0:
+                    raise
+                ib.cancelOrder(stop_trade.order)
+                await asyncio.sleep(0.5)
+                fresh_group = f"mm-repair-{ib.client.getReqId()}"
+                fresh_tp = LimitOrder("SELL", float(quantity), level)
+                fresh_tp.orderId = ib.client.getReqId()
+                fresh_tp.transmit = False
+                fresh_tp.tif = "GTC"
+                fresh_tp.outsideRth = False
+                fresh_tp.ocaGroup = fresh_group
+                fresh_tp.ocaType = 1
+                clean_legacy_order_fields(fresh_tp)
+                new_stop = StopOrder(
+                    "SELL", float(quantity), stop_price,
+                    orderId=ib.client.getReqId(), transmit=True,
+                )
+                new_stop.ocaGroup = fresh_group
+                new_stop.ocaType = 1
+                new_stop.tif = "GTC"
+                new_stop.outsideRth = False
+                clean_legacy_order_fields(new_stop)
+                if self._account:
+                    new_stop.account = self._account
+                    fresh_tp.account = self._account
+                errors.clear()
+                tp_trade = ib.placeOrder(contract, fresh_tp)
+                stop_placed = ib.placeOrder(contract, new_stop)
+                status = await self._await_status(
+                    tp_trade, errors, "take-profit",
+                )
+                await self._await_status(stop_placed, errors, "stop-loss")
+                return {
+                    "order_id": fresh_tp.orderId,
+                    "status": status,
+                    "take_profit_price": level,
+                    "oca_group": fresh_group,
+                    "stop_loss_order_id": new_stop.orderId,
+                    "stop_loss_price": stop_price,
+                }
+            return {
+                "order_id": target.orderId,
+                "status": status,
+                "take_profit_price": level,
+                "oca_group": oca_group,
+            }
+        finally:
+            ib.errorEvent -= on_error
+
+    def submit_take_profit(
+        self,
+        symbol: str,
+        quantity: float,
+        target_price: float,
+        stop_order_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Send a take-profit sell for an already-open long (repair path)."""
+        self._require_ib()
+        return self._submit(
+            lambda: self._place_take_profit_on_loop(
+                symbol, quantity, target_price, stop_order_id,
+            ),
+            timeout=max(self._op_timeout, 20.0),
+        )
 
     def cancel_order(self, order_id: int) -> bool:
         """Cancel a single open order by id. Returns False if it is unknown."""

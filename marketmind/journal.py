@@ -679,6 +679,65 @@ class PaperJournal:
             )
             self.conn.commit()
 
+    def attach_take_profit(
+        self,
+        symbol: str,
+        take_profit_order_id: int,
+        take_profit_price: float,
+        stop_loss_order_id: Optional[int] = None,
+        stop_loss_price: Optional[float] = None,
+    ) -> None:
+        """Record a repaired take-profit sell on the open entry for *symbol*.
+
+        When the repair recreates the stop as part of a fresh OCA pair, pass
+        the new stop id/price so the journal stays aligned with IBKR.
+        """
+        with self._lock:
+            if stop_loss_order_id is not None and stop_loss_price is not None:
+                self.conn.execute(
+                    """UPDATE paper_orders
+                          SET take_profit_order_id = ?, take_profit_price = ?,
+                              stop_loss_order_id = ?, stop_loss_price = ?
+                        WHERE symbol = ?
+                          AND lower(COALESCE(outcome, 'open')) = 'open'
+                          AND lower(status) NOT IN
+                              ('blocked', 'error', 'failed', 'rejected')""",
+                    (int(take_profit_order_id), float(take_profit_price),
+                     int(stop_loss_order_id), float(stop_loss_price), symbol),
+                )
+            else:
+                self.conn.execute(
+                    """UPDATE paper_orders
+                          SET take_profit_order_id = ?, take_profit_price = ?
+                        WHERE symbol = ?
+                          AND lower(COALESCE(outcome, 'open')) = 'open'
+                          AND lower(status) NOT IN
+                              ('blocked', 'error', 'failed', 'rejected')""",
+                    (int(take_profit_order_id), float(take_profit_price),
+                     symbol),
+                )
+            self.conn.commit()
+
+    def backfill_zero_entry_prices(self) -> int:
+        """Replace MKT placeholder entry_price=0 with reference_price.
+
+        IB MarketOrder.lmtPrice is 0.0; older rows stored that as entry_price
+        and the stopped Open positions path then showed avg cost / value 0.
+        """
+        with self._lock:
+            cur = self.conn.execute(
+                """UPDATE paper_orders
+                      SET entry_price = reference_price
+                    WHERE (entry_price IS NULL OR entry_price <= 0)
+                      AND reference_price IS NOT NULL
+                      AND reference_price > 0
+                      AND lower(COALESCE(outcome, 'open')) = 'open'
+                      AND lower(status) NOT IN
+                          ('blocked', 'error', 'failed', 'rejected')"""
+            )
+            self.conn.commit()
+            return int(cur.rowcount or 0)
+
     # ------------------------------------------------------------------
     # Trade propositions (human validation before paper submit)
     # ------------------------------------------------------------------

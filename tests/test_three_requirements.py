@@ -418,6 +418,7 @@ def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
     assert by_symbol["AAPL"]["Quantity"] == "10"
     assert by_symbol["AAPL"]["Avg cost"] == "$100.00"
     assert by_symbol["AAPL"]["Value"] == "$1,000.00"
+    # Without a separate mark, Market value falls back to qty×avg.
     assert by_symbol["AAPL"]["Market value"] == "$1,000.00"
     assert by_symbol["AAPL"]["TP"] == "$105.00"
     assert by_symbol["AAPL"]["SL"] == "$97.00"
@@ -429,8 +430,68 @@ def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
     assert by_symbol["SPX"]["Potential loss"] == "$400.00"
 
 
+def test_open_position_rows_stopped_mkt_zero_entry_uses_reference(tmp_path):
+    """Stopped path: MKT entry_price=0 must not zero avg cost / value."""
+    from marketmind.cockpit.tabs.trading import open_position_rows
+    from marketmind.data import DataStore
+    from marketmind.journal import PaperJournal
+
+    store = DataStore(tmp_path / "zero_entry.db")
+    journal = PaperJournal(store)
+    journal.record_bracket(
+        symbol="AAPL", side="BUY", quantity=259.0,
+        entry_order_id=19, entry_type="MKT", entry_price=0.0,
+        reference_price=359.275, take_profit_order_id=None,
+        take_profit_price=None, stop_loss_order_id=167,
+        stop_loss_price=339.29, status="PreSubmitted",
+    )
+    rows = open_position_rows(
+        journal, None, currency="USD",
+        mark_prices={"AAPL": 346.98},
+    )
+    store.close()
+    assert len(rows) == 1
+    assert rows[0]["Avg cost"] == "$359.27"
+    assert rows[0]["Value"] == "$93,052.22"  # 259 × 359.275
+    assert rows[0]["Market value"] == "$89,867.82"  # 259 × 346.98
+    assert rows[0]["SL"] == "$339.29"
+    assert rows[0]["TP"] == "—"
+
+
+def test_open_position_rows_market_value_uses_mark_not_only_avg(tmp_path):
+    """Market value = qty × latest mark; Value stays qty × avg cost."""
+    from marketmind.cockpit.tabs.trading import open_position_rows
+    from marketmind.data import DataStore
+    from marketmind.journal import PaperJournal
+
+    store = DataStore(tmp_path / "mark_mv.db")
+    journal = PaperJournal(store)
+    journal.record_bracket(
+        symbol="MSFT", side="BUY", quantity=10.0,
+        entry_order_id=1, entry_type="MKT", entry_price=400.0,
+        reference_price=400.0, take_profit_order_id=2,
+        take_profit_price=420.0, stop_loss_order_id=3,
+        stop_loss_price=380.0, status="Submitted",
+    )
+    stopped = open_position_rows(
+        journal, None, currency="USD", mark_prices={"MSFT": 450.0},
+    )
+    running = open_position_rows(
+        journal,
+        [{"symbol": "MSFT", "position": 10.0, "avg_cost": 400.0,
+          "market_price": 450.0, "market_value": 4500.0}],
+        currency="USD",
+    )
+    store.close()
+    assert stopped[0]["Value"] == "$4,000.00"
+    assert stopped[0]["Market value"] == "$4,500.00"
+    assert running[0]["Value"] == "$4,000.00"
+    assert running[0]["Market value"] == "$4,500.00"
+    assert stopped[0]["Avg cost"] == running[0]["Avg cost"] == "$400.00"
+
+
 def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
-    """Running path: live qty/avg overlay; Value = Market value = qty×avg."""
+    """Running path: live qty/avg overlay; Market value from live mark."""
     from marketmind.cockpit.tabs.trading import open_position_rows
     from marketmind.data import DataStore
     from marketmind.journal import PaperJournal
@@ -446,7 +507,7 @@ def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
     )
     live = [{
         "symbol": "MSFT", "position": 5.0, "avg_cost": 401.0,
-        "market_value": 2050.0,
+        "market_price": 410.0, "market_value": 2050.0,
     }]
     rows = open_position_rows(journal, live, currency="USD")
     store.close()
@@ -456,7 +517,7 @@ def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
     assert rows[0]["Quantity"] == "5"
     assert rows[0]["Value"] == "$2,005.00"
     assert rows[0]["Avg cost"] == "$401.00"
-    assert rows[0]["Market value"] == "$2,005.00"
+    assert rows[0]["Market value"] == "$2,050.00"
     assert rows[0]["TP"] == "$420.00"
     assert rows[0]["SL"] == "$380.00"
     assert rows[0]["Potential win"] == "$95.00"
@@ -464,7 +525,7 @@ def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
 
 
 def test_open_position_rows_identical_running_vs_stopped(tmp_path):
-    """Same columns and values when live qty/avg match the journal entry."""
+    """Same columns and values when live qty/avg/mark match journal + marks."""
     from marketmind.cockpit.tabs.trading import open_position_rows
     from marketmind.data import DataStore
     from marketmind.journal import PaperJournal
@@ -478,12 +539,15 @@ def test_open_position_rows_identical_running_vs_stopped(tmp_path):
         take_profit_price=105.0, stop_loss_order_id=52,
         stop_loss_price=97.0, status="Submitted",
     )
-    stopped = open_position_rows(journal, None, currency="USD")
+    marks = {"AAPL": 101.0}
+    stopped = open_position_rows(
+        journal, None, currency="USD", mark_prices=marks,
+    )
     running = open_position_rows(
         journal,
         [{"symbol": "AAPL", "position": 10.0, "avg_cost": 100.0,
-          "market_value": 1010.0}],
-        currency="USD",
+          "market_price": 101.0, "market_value": 1010.0}],
+        currency="USD", mark_prices=marks,
     )
     store.close()
     assert list(stopped[0]) == list(running[0]) == list(_OPEN_POSITION_COLUMNS)
