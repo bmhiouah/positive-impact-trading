@@ -49,8 +49,14 @@ def make_intent(symbol: str = "AAPL",
                 debt_to_market_cap: float = 0.10,
                 is_impact_etf: bool = False,
                 is_spot_metal: bool = False,
-                quantity: float = 10.0) -> OrderIntent:
-    """Helper to build a compliant OrderIntent by default."""
+                quantity: float = 10.0,
+                stop_price: float | None = 95.0,
+                target_price: float | None = 105.0) -> OrderIntent:
+    """Helper to build a compliant OrderIntent by default.
+
+    BUY defaults include stop + take-profit prices (required for every entry).
+    Pass ``stop_price=None`` / ``target_price=None`` to assert those gates.
+    """
     return OrderIntent(
         symbol=symbol,
         asset_class=asset_class,
@@ -61,6 +67,8 @@ def make_intent(symbol: str = "AAPL",
         debt_to_market_cap=debt_to_market_cap,
         is_impact_etf=is_impact_etf,
         is_spot_metal=is_spot_metal,
+        stop_price=stop_price if side == OrderSide.BUY else None,
+        target_price=target_price if side == OrderSide.BUY else None,
     )
 
 
@@ -343,6 +351,21 @@ class TestOrderValidator:
         verdict = validate_order_intent(make_intent())
         assert verdict.timestamp_utc is not None
         assert len(verdict.timestamp_utc) > 0
+
+    def test_buy_requires_stop_and_take_profit(self):
+        no_stop = make_intent(stop_price=None, target_price=105.0)
+        verdict = validate_order_intent(no_stop)
+        assert verdict.approved is False
+        assert any("stop_price" in r for r in verdict.blocked_reasons)
+
+        no_tp = make_intent(stop_price=95.0, target_price=None)
+        verdict = validate_order_intent(no_tp)
+        assert verdict.approved is False
+        assert any("target_price" in r for r in verdict.blocked_reasons)
+
+    def test_sell_close_does_not_require_brackets(self):
+        verdict = validate_order_intent(make_intent(side=OrderSide.SELL))
+        assert verdict.approved is True
 
 
 # ---------------------------------------------------------------------------

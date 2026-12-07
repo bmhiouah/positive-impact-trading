@@ -85,8 +85,10 @@ class OrderIntent:
         debt_to_market_cap: Total debt / market cap ratio (for equity screening).
         is_impact_etf:     True if the symbol is a known impact-screened ETF.
         is_spot_metal:     True if the symbol is a physical spot metal.
-        stop_price:        Protective sell-stop for a BUY. Ignored on a close.
-        target_price:      Optional sell-limit. Absent when the stop trails.
+        stop_price:        Protective sell-stop for a BUY (required on BUY).
+        target_price:      Take-profit sell-limit for a BUY (required on BUY).
+                           Ignored on a close. Both exit legs must be present
+                           so every long opens as a full TP+SL bracket.
     """
 
     symbol: str

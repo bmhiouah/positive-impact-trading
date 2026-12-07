@@ -64,6 +64,19 @@ class OrderValidator:
                 "long) or SELL (close long). You cannot sell what you do not own."
             )
 
+        # --- 2b. Every BUY must carry TP + SL exit prices -----------------
+        if order_intent.side == OrderSide.BUY:
+            if order_intent.stop_price is None:
+                blocked.append(
+                    "BUY requires a stop_price — no naked entries without a "
+                    "stop-loss sell."
+                )
+            if order_intent.target_price is None:
+                blocked.append(
+                    "BUY requires a target_price — no naked entries without a "
+                    "take-profit sell."
+                )
+
         # --- 3. Blacklisted asset classes ---------------------------------
         if order_intent.asset_class in (
             AssetClass.DERIVATIVE,

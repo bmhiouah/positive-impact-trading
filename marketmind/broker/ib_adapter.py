@@ -210,15 +210,21 @@ def limit_target(reference: float, target: float) -> float:
 def build_protected_entry(ib: IB, action: str, quantity: float,
                           entry_limit: Optional[float], stop_price: float,
                           account: Optional[str] = None,
-                          target_price: Optional[float] = None
-                          ) -> Tuple[IBOrder, IBOrder, Optional[IBOrder]]:
-    """Parent buy, a GTC stop, and an optional GTC target.
+                          *,
+                          target_price: float
+                          ) -> Tuple[IBOrder, IBOrder, IBOrder]:
+    """Parent buy plus mandatory GTC take-profit and GTC stop sells.
 
-    The stop is good-til-cancelled because the position is held for weeks.
-    A day order would expire and leave the shares unprotected overnight.
-    When a target is present it is transmitted before the stop, and the stop
-    is the leg that releases the bracket.
+    Both exit legs cover the full quantity. They share an OCA group so a fill
+    on either cancels the other — the position is never left half-protected.
+    The stop transmits last and releases the whole bracket. Day orders are
+    refused: a GTC stop keeps the shares covered overnight.
     """
+    if target_price is None or float(target_price) <= 0:
+        raise ValueError("every buy requires a take-profit target_price")
+    if stop_price is None or float(stop_price) <= 0:
+        raise ValueError("every buy requires a stop_loss stop_price")
+
     parent_id = ib.client.getReqId()
     reverse = "SELL" if action == "BUY" else "BUY"
 
@@ -229,18 +235,19 @@ def build_protected_entry(ib: IB, action: str, quantity: float,
     parent.orderId = parent_id
     parent.transmit = False
 
-    target = None
-    if target_price and target_price > 0:
-        target = LimitOrder(
-            reverse, quantity, float(target_price),
-            orderId=ib.client.getReqId(), parentId=parent_id, transmit=False,
-        )
+    target = LimitOrder(
+        reverse, quantity, float(target_price),
+        orderId=ib.client.getReqId(), parentId=parent_id, transmit=False,
+    )
     stop_loss = StopOrder(
         reverse, quantity, float(stop_price),
         orderId=ib.client.getReqId(), parentId=parent_id, transmit=True,
     )
-    legs = (parent, stop_loss) if target is None else (parent, target, stop_loss)
-    for leg in legs:
+    oca_group = f"mm-bracket-{parent_id}"
+    for child in (target, stop_loss):
+        child.ocaGroup = oca_group
+        child.ocaType = 1  # cancel remaining with block
+    for leg in (parent, target, stop_loss):
         clean_legacy_order_fields(leg)
         leg.tif = "GTC"
         leg.outsideRth = False
@@ -1052,13 +1059,21 @@ class IBKRAdapter:
                 f"no market price for {order_intent.symbol} — refusing to send "
                 "a buy without a stop"
             )
+        if order_intent.side.value == "BUY":
+            if order_intent.stop_price is None:
+                raise RuntimeError(
+                    f"refusing buy for {order_intent.symbol} without a stop loss"
+                )
+            if order_intent.target_price is None:
+                raise RuntimeError(
+                    f"refusing buy for {order_intent.symbol} without a take profit"
+                )
         stop = protective_stop(reference, order_intent.stop_price)
-        target_level = None
-        if getattr(order_intent, "target_price", None):
-            target_level = limit_target(reference, order_intent.target_price)
+        target_level = limit_target(reference, order_intent.target_price)
         parent, stop_loss, target = build_protected_entry(
             ib, order_intent.side.value, order_intent.quantity,
-            order_intent.limit_price, stop, self._account, target_level,
+            order_intent.limit_price, stop, self._account,
+            target_price=target_level,
         )
 
         errors: List[tuple[int, str]] = []
@@ -1069,15 +1084,14 @@ class IBKRAdapter:
         ib.errorEvent += on_error
         try:
             parent_trade = ib.placeOrder(contract, parent)
-            if target is not None:
-                ib.placeOrder(contract, target)
+            ib.placeOrder(contract, target)
             ib.placeOrder(contract, stop_loss)
             logger.info(
-                "ENTRY SENT %s %s %s: id=%s ref=%.2f stop=%.2f (id=%s) target=%s",
+                "ENTRY SENT %s %s %s: id=%s ref=%.2f stop=%.2f (id=%s) "
+                "target=%.2f (id=%s)",
                 order_intent.side.value, order_intent.symbol,
                 order_intent.quantity, parent.orderId, reference,
-                stop, stop_loss.orderId,
-                f"{target_level:.2f}" if target_level else "none",
+                stop, stop_loss.orderId, target_level, target.orderId,
             )
             status = await self._await_status(parent_trade, errors, "entry")
             return {
@@ -1087,7 +1101,7 @@ class IBKRAdapter:
                 "entry_type": parent.orderType,
                 "entry_price": _maybe_num(getattr(parent, "lmtPrice", None)),
                 "reference_price": reference,
-                "take_profit_order_id": None if target is None else target.orderId,
+                "take_profit_order_id": target.orderId,
                 "take_profit_price": target_level,
                 "stop_loss_order_id": stop_loss.orderId,
                 "stop_loss_price": stop,
@@ -1127,7 +1141,29 @@ class IBKRAdapter:
             ib.errorEvent -= on_error
 
     def submit_order(self, order_intent) -> Dict[str, Any]:
-        """Validate through compliance, then send a buy with its GTC stop."""
+        """Validate through compliance, then send a buy with TP+SL sells.
+
+        A BUY without both ``stop_price`` and ``target_price`` is refused
+        before any IB call — no naked entries.
+        """
+        if getattr(order_intent, "side", None) is not None and (
+            order_intent.side.value == "BUY"
+        ):
+            if order_intent.stop_price is None:
+                return {
+                    "approved": False,
+                    "submitted": False,
+                    "order_id": None,
+                    "rejection_reason": "BUY requires stop_price (stop loss)",
+                }
+            if order_intent.target_price is None:
+                return {
+                    "approved": False,
+                    "submitted": False,
+                    "order_id": None,
+                    "rejection_reason": "BUY requires target_price (take profit)",
+                }
+
         decision: ExecutionDecision = self._engine.submit(order_intent)
         if not decision.verdict.approved:
             return {
@@ -1149,6 +1185,12 @@ class IBKRAdapter:
             raise RuntimeError(
                 f"Failed to submit entry for {order_intent.symbol} to IBKR: {exc}"
             ) from exc
+        if result.get("take_profit_order_id") is None or (
+            result.get("stop_loss_order_id") is None
+        ):
+            raise RuntimeError(
+                f"Bracket for {order_intent.symbol} missing TP or SL order id"
+            )
         return {
             "approved": True,
             "submitted": True,

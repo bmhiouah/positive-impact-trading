@@ -41,7 +41,8 @@ LIVE = os.getenv("MARKETMIND_IB_INTEGRATION", "").lower() in {"1", "true", "yes"
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
 
-def _intent(limit_price=1.00):
+def _intent(limit_price=1.00, target_price=10_000.0):
+    """Unfillable paper bracket: entry limit far below, TP far above market."""
     return OrderIntent(
         symbol="AAPL",
         asset_class=AssetClass.EQUITY,
@@ -54,6 +55,7 @@ def _intent(limit_price=1.00):
         is_spot_metal=False,
         limit_price=limit_price,  # far below market: rests, never fills
         stop_price=0.50,
+        target_price=target_price,  # far above market: unfillable TP
     )
 
 
@@ -94,8 +96,8 @@ def test_protective_stop_must_sit_below_the_reference() -> None:
         protective_stop(0.0, 1.0)
 
 
-def test_protected_entry_is_a_buy_plus_a_gtc_stop() -> None:
-    """Parent + stop, parentId link, and only the stop transmits."""
+def test_protected_entry_is_buy_plus_tp_and_sl() -> None:
+    """Parent + TP + SL, parentId link, OCA on exits, stop transmits last."""
     class FakeClient:
         def __init__(self):
             self.next_id = 10
@@ -106,22 +108,58 @@ def test_protected_entry_is_a_buy_plus_a_gtc_stop() -> None:
 
     fake_ib = SimpleNamespace(client=FakeClient())
     parent, stop_loss, target = build_protected_entry(
-        fake_ib, "BUY", 4.0, None, 92.0, account="DU123"
+        fake_ib, "BUY", 4.0, None, 92.0, account="DU123", target_price=110.0,
     )
-    assert target is None
+    assert target is not None
     assert parent.action == "BUY" and parent.orderType == "MKT"
     assert parent.totalQuantity == 4.0
     assert parent.transmit is False
+    assert target.action == "SELL" and target.orderType == "LMT"
+    assert target.lmtPrice == 110.0 and target.transmit is False
+    assert target.parentId == parent.orderId
+    assert target.totalQuantity == 4.0
     assert stop_loss.action == "SELL" and stop_loss.orderType == "STP"
     assert stop_loss.auxPrice == 92.0 and stop_loss.transmit is True
     assert stop_loss.parentId == parent.orderId
-    assert parent.orderId != stop_loss.orderId
-    for leg in (parent, stop_loss):
+    assert stop_loss.totalQuantity == 4.0
+    assert parent.orderId != stop_loss.orderId != target.orderId
+    assert target.ocaGroup == stop_loss.ocaGroup == f"mm-bracket-{parent.orderId}"
+    assert target.ocaType == stop_loss.ocaType == 1
+    for leg in (parent, target, stop_loss):
         assert leg.eTradeOnly is False
         assert leg.firmQuoteOnly is False
         assert leg.nbboPriceCap is None
         assert leg.account == "DU123"
         assert leg.tif == "GTC"
+
+
+def test_protected_entry_refuses_missing_target() -> None:
+    fake_ib = SimpleNamespace(client=SimpleNamespace(getReqId=lambda: 1))
+    with pytest.raises(ValueError, match="take-profit"):
+        build_protected_entry(
+            fake_ib, "BUY", 1.0, None, 92.0, target_price=0.0,
+        )
+
+
+def test_submit_order_refuses_buy_without_tp_or_sl() -> None:
+    adapter = IBKRAdapter(engine=ImpactExecutionEngine())
+    bare = OrderIntent(
+        symbol="AAPL", asset_class=AssetClass.EQUITY, side=OrderSide.BUY,
+        quantity=1.0, account_type=AccountType.CASH, sector="technology",
+        debt_to_market_cap=0.10,
+    )
+    out = adapter.submit_order(bare)
+    assert out["approved"] is False and out["submitted"] is False
+    assert "stop_price" in (out["rejection_reason"] or "")
+
+    stop_only = OrderIntent(
+        symbol="AAPL", asset_class=AssetClass.EQUITY, side=OrderSide.BUY,
+        quantity=1.0, account_type=AccountType.CASH, sector="technology",
+        debt_to_market_cap=0.10, stop_price=90.0,
+    )
+    out2 = adapter.submit_order(stop_only)
+    assert out2["approved"] is False and out2["submitted"] is False
+    assert "target_price" in (out2["rejection_reason"] or "")
 
 
 def test_num_helpers_handle_ib_nan() -> None:
@@ -324,10 +362,16 @@ def test_live_market_data_and_bracket_round_trip() -> None:
         assert result["order_id"] > 0
         assert result["status"] in ("Submitted", "PreSubmitted", "Filled")
         assert result["stop_loss_price"] < result["reference_price"]
-        assert result["take_profit_order_id"] is None
+        assert result["take_profit_price"] > result["reference_price"]
+        assert result["take_profit_order_id"] is not None
         assert result["stop_loss_order_id"] != result["order_id"]
+        assert result["take_profit_order_id"] != result["stop_loss_order_id"]
 
-        ids = [result["order_id"], result["stop_loss_order_id"]]
+        ids = [
+            result["order_id"],
+            result["take_profit_order_id"],
+            result["stop_loss_order_id"],
+        ]
         assert adapter.cancel_orders(ids) >= 1
     finally:
         adapter.disconnect()

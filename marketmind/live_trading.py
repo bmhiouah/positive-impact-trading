@@ -18,8 +18,9 @@ calls its thread-safe synchronous methods from a dedicated background thread.
 
 The thread checks the connection and reads fills on every poll. Propositions
 and automated exits run once per New York session on the last completed daily
-bar. A validated long entry is a market buy plus a GTC stop. Stopping the algo
-leaves that stop in place.
+bar. A validated long entry is a market buy plus GTC take-profit and stop
+sells (never an entry without both). Stopping the algo leaves those brackets
+resting at IBKR.
 """
 
 from __future__ import annotations
@@ -409,12 +410,31 @@ class LiveTradingRunner:
             logger.debug("Could not read positions: %s", exc)
         return held
 
+    @staticmethod
+    def _ensure_target(price: float, target: Optional[float]) -> float:
+        """Take-profit price for a buy — rule target or default +pct."""
+        px = float(price)
+        if target is not None:
+            level = float(target)
+            if level > px:
+                return round(level, 2)
+        return round(px * (1.0 + float(config.DEFAULT_TAKE_PROFIT_PCT)), 2)
+
     def _enter(self, signal: Dict[str, Any], snap, quantity: int) -> str:
-        """Send one buy plus its stop. Returns submitted, blocked, skipped or error."""
+        """Send one buy with mandatory TP+SL sells.
+
+        Returns submitted, blocked, skipped or error. Never opens without both
+        exit legs.
+        """
         symbol = signal["symbol"]
+        stop = float(signal["stop"])
+        target = self._ensure_target(float(signal["price"]), signal.get("target"))
+        if not (0 < stop < float(signal["price"])):
+            logger.error("Entry refused for %s — invalid stop %s vs %s",
+                         symbol, stop, signal["price"])
+            return "error"
         intent = self._intent(symbol, OrderSide.BUY, quantity,
-                              stop_price=float(signal["stop"]),
-                              target_price=signal.get("target"))
+                              stop_price=stop, target_price=target)
         try:
             result = self._adapter.submit_order(intent)
         except Exception as exc:  # noqa: BLE001
@@ -422,8 +442,8 @@ class LiveTradingRunner:
                 symbol=symbol, side="BUY", quantity=quantity,
                 entry_order_id=None, entry_type="MKT",
                 entry_price=None, reference_price=float(signal["price"]),
-                take_profit_order_id=None, take_profit_price=None,
-                stop_loss_order_id=None, stop_loss_price=float(signal["stop"]),
+                take_profit_order_id=None, take_profit_price=target,
+                stop_loss_order_id=None, stop_loss_price=stop,
                 status="error", account_id=snap.account_id, note=str(exc),
             )
             logger.error("Entry failed for %s: %s", symbol, exc)
@@ -434,14 +454,20 @@ class LiveTradingRunner:
                 symbol=symbol, side="BUY", quantity=quantity,
                 entry_order_id=None, entry_type="MKT",
                 entry_price=None, reference_price=float(signal["price"]),
-                take_profit_order_id=None, take_profit_price=None,
-                stop_loss_order_id=None, stop_loss_price=float(signal["stop"]),
+                take_profit_order_id=None, take_profit_price=target,
+                stop_loss_order_id=None, stop_loss_price=stop,
                 status="blocked", account_id=snap.account_id, note=str(reason),
             )
             logger.info("Not sent for %s: %s", symbol, reason)
             return "blocked"
         if not result.get("submitted"):
             return "skipped"
+        if (result.get("take_profit_order_id") is None
+                or result.get("stop_loss_order_id") is None):
+            logger.error(
+                "Entry for %s missing TP/SL ids — treating as error", symbol,
+            )
+            return "error"
         self._journal.record_bracket(
             symbol=symbol, side="BUY", quantity=quantity,
             entry_order_id=result.get("order_id"),
@@ -456,8 +482,11 @@ class LiveTradingRunner:
             account_id=snap.account_id,
             note=signal.get("rationale") or signal.get("strategy_name") or "",
         )
-        logger.info("ENTRY SUBMITTED %s x%s stop %s (id=%s)",
-                    symbol, quantity, result["stop_loss_price"], result.get("order_id"))
+        logger.info(
+            "ENTRY SUBMITTED %s x%s TP %s SL %s (id=%s)",
+            symbol, quantity, result.get("take_profit_price"),
+            result["stop_loss_price"], result.get("order_id"),
+        )
         return "submitted"
 
     def _flatten(self, symbol: str, quantity: float, stop_order_id: Optional[int],
@@ -662,8 +691,9 @@ class LiveTradingRunner:
                 logger.info("Skipping %s — the stop risks more than the budget "
                             "on a single share", symbol)
                 continue
+            target = self._ensure_target(reading.price, reading.target)
             ok, note = self._compliance_preview(
-                symbol, quantity, stop=reading.stop, target=reading.target,
+                symbol, quantity, stop=reading.stop, target=target,
             )
             score = self._entry_score(
                 book, rule, reading.index, reading.price, reading.stop,
@@ -678,7 +708,7 @@ class LiveTradingRunner:
                 "quantity": quantity,
                 "entry_ref": float(reading.price),
                 "stop_price": float(reading.stop),
-                "target_price": reading.target,
+                "target_price": target,
                 "rationale": rationale,
                 "strategy_key": strategy_key,
                 "score": score,
@@ -744,18 +774,20 @@ class LiveTradingRunner:
 
         symbol = prop["symbol"]
         quantity = int(prop["quantity"])
+        price = float(prop["entry_ref"])
+        stop = float(prop["stop_price"])
+        target = self._ensure_target(price, prop.get("target_price"))
         signal = {
             "symbol": symbol,
-            "stop": float(prop["stop_price"]),
-            "price": float(prop["entry_ref"]),
-            "target": prop.get("target_price"),
+            "stop": stop,
+            "price": price,
+            "target": target,
             "rationale": prop.get("rationale") or prop.get("strategy_key"),
             "strategy_name": prop.get("strategy_key"),
         }
         # Re-run ethics at submit time (debt may have been filled since propose).
         ok, note = self._compliance_preview(
-            symbol, quantity,
-            stop=signal["stop"], target=signal.get("target"),
+            symbol, quantity, stop=stop, target=target,
         )
         if not ok:
             self._journal.set_proposition_status(
@@ -764,9 +796,9 @@ class LiveTradingRunner:
             self._journal.record_bracket(
                 symbol=symbol, side="BUY", quantity=quantity,
                 entry_order_id=None, entry_type="MKT",
-                entry_price=None, reference_price=signal["price"],
-                take_profit_order_id=None, take_profit_price=None,
-                stop_loss_order_id=None, stop_loss_price=signal["stop"],
+                entry_price=None, reference_price=price,
+                take_profit_order_id=None, take_profit_price=target,
+                stop_loss_order_id=None, stop_loss_price=stop,
                 status="blocked", account_id=prop.get("account_id"),
                 note=note,
             )

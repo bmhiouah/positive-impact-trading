@@ -17,7 +17,7 @@ database row, not a code change.
 | Gateway | `127.0.0.1:4002` (paper) |
 | Client id | `1` — one connection at a time |
 | Market data | delayed, type `3` |
-| Take profit / stop loss | `+5%` / `−3%` from the reference price |
+| Take profit / stop loss | Every buy is a 3-leg bracket (BUY + TP sell + SL sell). Default TP `+5%` when the rule has no target; stop from ATR (or fixed % in a stock file). |
 | History | `1 Y` of `1 day` bars |
 | Min bars for signals | `60` |
 | Data stale after | `36 h` |

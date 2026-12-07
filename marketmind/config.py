@@ -23,13 +23,16 @@ POLL_INTERVAL = 60.0      # seconds between connection checks and fill reads
 
 # The one live rule. Buy when the stock's own return from 12 months ago to
 # 1 month ago is positive. The stop is two 20-day average ranges under the
-# highest close since entry, and it only moves up. There is no take-profit.
-# Each entry risks the same small fraction of the account; the share count
-# comes from that budget divided by the stop distance.
+# highest close since entry (and may trail up). Every buy also carries a
+# take-profit sell limit; when the rule has no target, DEFAULT_TAKE_PROFIT_PCT
+# fills it so no entry is ever naked. Each entry risks the same small fraction
+# of the account; the share count comes from that budget divided by the stop
+# distance.
 MOMENTUM_FORMATION = 252   # trading days, about twelve months
 MOMENTUM_SKIP = 21         # skip the last month (short-term reversal)
 ATR_PERIOD = 20
 ATR_MULTIPLE = 2.0
+DEFAULT_TAKE_PROFIT_PCT = 0.05  # +5% sell limit when the rule has no target
 RISK_FRACTION = 0.005          # of net liquidation, per trade
 MAX_POSITION_FRACTION = 0.20   # notional cap, so a tiny stop cannot buy the book
 
