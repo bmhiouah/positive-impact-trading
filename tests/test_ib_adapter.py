@@ -132,6 +132,58 @@ def test_num_helpers_handle_ib_nan() -> None:
     assert _maybe_num("346.24") == 346.24
 
 
+def test_get_positions_prefers_portfolio_market_value() -> None:
+    """Allocation donut needs marketValue; bare Position rows do not carry it."""
+    contract = SimpleNamespace(
+        symbol="AAPL", conId=1, primaryExchange="SMART", currency="USD",
+    )
+    portfolio_item = SimpleNamespace(
+        contract=contract,
+        position=10.0,
+        averageCost=250.0,
+        marketPrice=255.0,
+        marketValue=2550.0,
+        unrealizedPNL=50.0,
+    )
+    adapter = IBKRAdapter()
+    fake_ib = SimpleNamespace(
+        portfolio=lambda: [portfolio_item],
+        positions=lambda: [],
+    )
+    adapter._require_ib = lambda: fake_ib  # type: ignore[method-assign]
+    adapter._submit = lambda fn, timeout=None: fn()  # type: ignore[method-assign]
+
+    rows = adapter.get_positions()
+    assert len(rows) == 1
+    assert rows[0]["symbol"] == "AAPL"
+    assert rows[0]["position"] == 10.0
+    assert rows[0]["market_value"] == pytest.approx(2550.0)
+
+
+def test_get_positions_fallback_estimates_value_from_avg_cost() -> None:
+    """When portfolio() is empty, positions() still get cost-based market_value."""
+    contract = SimpleNamespace(
+        symbol="MSFT", conId=2, primaryExchange="SMART", currency="USD",
+    )
+    bare = SimpleNamespace(
+        contract=contract,
+        position=4.0,
+        avgCost=400.0,
+    )
+    adapter = IBKRAdapter()
+    fake_ib = SimpleNamespace(
+        portfolio=lambda: [],
+        positions=lambda: [bare],
+    )
+    adapter._require_ib = lambda: fake_ib  # type: ignore[method-assign]
+    adapter._submit = lambda fn, timeout=None: fn()  # type: ignore[method-assign]
+
+    rows = adapter.get_positions()
+    assert len(rows) == 1
+    assert rows[0]["symbol"] == "MSFT"
+    assert rows[0]["market_value"] == pytest.approx(1600.0)
+
+
 def test_pick_tag_prefers_base_currency() -> None:
     values = [
         SimpleNamespace(tag="NetLiquidation", value="100", currency="EUR"),

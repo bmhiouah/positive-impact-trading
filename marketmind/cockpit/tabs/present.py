@@ -92,7 +92,8 @@ def render(store=None) -> None:
             st.caption(f"Could not read the live session: {exc}")
             live_positions = None
 
-    # Always surface open longs: live IBKR while running, else journal.
+    # Live IBKR longs when the feed has any; empty live after Start Algo
+    # falls back to journal so open positions / cards do not wipe to zero.
     position_rows = open_position_rows(
         journal, live_positions, currency=currency,
     )
@@ -156,5 +157,6 @@ def render(store=None) -> None:
 
     # Live Trading nav mounts this module (not trading.render). Keep the
     # Allocation-by-stock Plotly donut on the page Badre actually opens.
-    # Stopped algo → journal open longs + split cash; running → live IBKR.
+    # Running prefers live IBKR longs; empty live keeps journal open longs
+    # so Start Algo cannot collapse the donut to cash-only.
     _render_allocation(state, journal, currency)

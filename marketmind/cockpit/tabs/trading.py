@@ -80,10 +80,17 @@ def _allocation_figure(
         symbol = str(row.get("symbol") or "?")
         qty = float(row.get("position") or row.get("quantity") or 0.0)
         value = float(row.get("market_value") or 0.0)
+        if value <= 0 and qty > 0:
+            # Never size a slice by share count vs cash currency — that made
+            # open longs look like a cash-only donut after Start Algo.
+            avg = float(row.get("avg_cost") or row.get("entry_price") or 0.0)
+            value = abs(qty) * avg if avg > 0 else 0.0
         if value <= 0 and qty <= 0:
             continue
+        if value <= 0:
+            continue
         labels.append(symbol)
-        values.append(max(value, 0.0) or abs(qty))
+        values.append(value)
         custom.append([symbol, qty, value])
         colors.append(palette[i % len(palette)])
     if cash is not None and cash > 0:
@@ -144,6 +151,33 @@ def _holdings_from_journal(journal) -> List[Dict[str, Any]]:
     return rows
 
 
+def _live_longs(live_positions: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Positive-qty rows from a live IBKR positions payload (may be empty)."""
+    if not live_positions:
+        return []
+    return [
+        p for p in live_positions
+        if float(p.get("position") or 0.0) > 0
+    ]
+
+
+def resolve_allocation_holdings(
+    journal,
+    live_positions: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Holdings for the Allocation-by-stock donut.
+
+    Prefer live IBKR longs when the session reports any. An empty live list
+    (common right after Start Algo before portfolio events settle, or when
+    the feed briefly clears) must not wipe open journal longs — that was the
+    cash-only donut bug.
+    """
+    longs = _live_longs(live_positions)
+    if longs:
+        return longs
+    return _holdings_from_journal(journal)
+
+
 def _bracket_by_symbol(journal) -> Dict[str, Dict[str, Any]]:
     """Latest open journal bracket per symbol (TP/SL set at order time)."""
     out: Dict[str, Dict[str, Any]] = {}
@@ -160,17 +194,17 @@ def open_position_rows(
 ) -> List[Dict[str, str]]:
     """Display rows for Open positions, always including order-time TP/SL.
 
-    Prefer live IBKR longs when provided; otherwise journal open brackets.
+    Prefer live IBKR longs when the feed has any; an empty live list falls
+    back to journal open brackets so Start Algo cannot blank the table.
     Take-profit / stop-loss prices come from the journal (what was set when
     the bracket was submitted), not from IBKR position payloads.
     """
     brackets = _bracket_by_symbol(journal)
     rows: List[Dict[str, str]] = []
-    if live_positions is not None:
-        for pos in live_positions:
+    live_longs = _live_longs(live_positions)
+    if live_positions is not None and live_longs:
+        for pos in live_longs:
             qty = float(pos.get("position") or 0.0)
-            if qty <= 0:
-                continue
             symbol = str(pos.get("symbol") or "?")
             br = brackets.get(symbol, {})
             rows.append({
@@ -281,12 +315,10 @@ def _render_allocation(state, journal, currency: str) -> None:
     )
     holdings: List[Dict[str, Any]] = []
     cash: Optional[float] = None
+    live_positions: Optional[List[Dict[str, Any]]] = None
     if state.algo_running and state.algo_runner is not None:
         try:
-            holdings = [
-                p for p in state.algo_runner.adapter.get_positions()
-                if float(p.get("position") or 0) > 0
-            ]
+            live_positions = state.algo_runner.adapter.get_positions() or []
             snap = state.algo_runner.adapter.get_account_snapshot()
             cash = max(
                 0.0,
@@ -296,9 +328,11 @@ def _render_allocation(state, journal, currency: str) -> None:
             currency = snap.currency or currency
         except Exception as exc:  # noqa: BLE001
             st.caption(f"Could not read live positions for the chart: {exc}")
-            holdings = _holdings_from_journal(journal)
+            live_positions = None
+        # Empty / failed live feed keeps journal open longs (no cash-only wipe).
+        holdings = resolve_allocation_holdings(journal, live_positions)
     else:
-        holdings = _holdings_from_journal(journal)
+        holdings = resolve_allocation_holdings(journal, None)
         split = journal.split()
         if split is not None:
             cash = split.cash
