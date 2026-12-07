@@ -37,6 +37,41 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def gap_duration_str(
+    last_bar: Optional[datetime | date_type | str],
+    *,
+    today: Optional[date_type] = None,
+    buffer_days: int = config.GAP_FILL_BUFFER_DAYS,
+    full: str = config.HISTORY_DURATION,
+) -> str:
+    """IBKR ``durationStr`` covering the gap since the last stored daily bar.
+
+    Empty store → full history. Otherwise calendar days from last bar through
+    *today* plus a small buffer (weekends / holidays), clamped to full history
+    when the gap is long.
+    """
+    if last_bar is None:
+        return full
+    if isinstance(last_bar, datetime):
+        last_day = last_bar.date()
+    elif isinstance(last_bar, date_type):
+        last_day = last_bar
+    else:
+        parsed = _parse_stamp(last_bar) or _parse_bar_date(last_bar)
+        if parsed is None:
+            return full
+        last_day = parsed.date()
+    end = today or datetime.now(timezone.utc).date()
+    gap = (end - last_day).days
+    if gap < 0:
+        gap = 0
+    days = max(1, gap + max(0, int(buffer_days)))
+    # Daily bars: IB accepts "N D"; beyond ~365 days prefer the lab full window.
+    if days >= 365:
+        return full
+    return f"{days} D"
+
+
 def _parse_stamp(value: Any) -> Optional[datetime]:
     """Parse a journal/log timestamp. ``None`` means genuinely unparseable."""
     if isinstance(value, datetime):
@@ -94,17 +129,32 @@ class MarketDataService:
     # Ingestion
     # ------------------------------------------------------------------
 
+    def last_bar_timestamp(self, symbol: str) -> Optional[datetime]:
+        """Newest stored daily bar for *symbol*, or ``None`` when empty."""
+        row = self._store.conn.execute(
+            """SELECT MAX(timestamp) FROM price_bars
+               WHERE symbol = ? AND bar_size = ?""",
+            (normalize_symbol(symbol), config.HISTORY_BAR_SIZE),
+        ).fetchone()
+        if not row or not row[0]:
+            return None
+        return _parse_stamp(row[0]) or _parse_bar_date(row[0])
+
     def sync(self, adapter, symbols: Optional[List[str]] = None,
              duration: Optional[str] = None,
              bar_size: Optional[str] = None,
-             with_quotes: bool = True) -> Dict[str, Any]:
+             with_quotes: bool = True,
+             gap_fill: bool = False) -> Dict[str, Any]:
         """Refresh every requested symbol through the supplied IBKR session.
+
+        When ``gap_fill`` is True and no explicit ``duration`` is given, each
+        symbol requests only the window since its last stored bar (full
+        history when the store is empty). Upserts stay idempotent.
 
         Never aborts the whole batch because one symbol fails: each result
         carries its own status and error message, and each gets an audit row.
         """
         targets = symbols or self._universe.symbols()
-        duration = duration or config.HISTORY_DURATION
         bar_size = bar_size or config.HISTORY_BAR_SIZE
         results: List[Dict[str, Any]] = []
         total_bars = 0
@@ -113,10 +163,16 @@ class MarketDataService:
             started = _utcnow()
             status, error, warning = "ok", None, None
             bars_count, quote_ok = 0, False
+            if duration:
+                symbol_duration = duration
+            elif gap_fill:
+                symbol_duration = gap_duration_str(self.last_bar_timestamp(symbol))
+            else:
+                symbol_duration = config.HISTORY_DURATION
             try:
                 self._ingest_contract(adapter, symbol)
                 bars_count = self._ingest_bars(
-                    adapter, symbol, duration, bar_size
+                    adapter, symbol, symbol_duration, bar_size
                 )
                 total_bars += bars_count
                 if not bars_count:
@@ -139,7 +195,7 @@ class MarketDataService:
 
             self._store.log_data_update(DataUpdate(
                 symbol=symbol,
-                update_type="full_sync",
+                update_type="gap_sync" if gap_fill and not duration else "full_sync",
                 records_inserted=bars_count,
                 started_at=started,
                 completed_at=_utcnow(),
@@ -150,6 +206,7 @@ class MarketDataService:
             results.append({
                 "symbol": symbol, "status": status, "bars": bars_count,
                 "quote": quote_ok, "error": error, "warning": warning,
+                "duration": symbol_duration,
             })
 
         return {
@@ -157,6 +214,7 @@ class MarketDataService:
             "symbols": len(targets),
             "bars": total_bars,
             "ok": sum(1 for r in results if r["status"] == "ok"),
+            "gap_fill": bool(gap_fill and not duration),
             "results": results,
         }
 

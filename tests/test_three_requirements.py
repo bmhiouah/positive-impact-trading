@@ -1,0 +1,319 @@
+"""Three requirements: universe lock, gap sync, propose→validate→paper."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from marketmind import contest, momentum
+from marketmind.data import DataStore
+from marketmind.data.models import PriceBar
+from marketmind.journal import PaperJournal
+from marketmind.live_specs import trading_symbols
+from marketmind.live_trading import LiveTradingRunner
+from marketmind.market_data import MarketDataService, gap_duration_str
+from marketmind.stock_specs.loader import stock_spec_from_payload
+from marketmind.universe import Universe
+
+
+# ---------------------------------------------------------------------------
+# Req 1 — investable universe = enabled stocks/*.json when present
+# ---------------------------------------------------------------------------
+
+def test_trade_symbols_never_fall_through_when_specs_exist(tmp_path, monkeypatch):
+    stocks = tmp_path / "stocks"
+    stocks.mkdir()
+    (stocks / "AAA.json").write_text(
+        """{
+          "ticker": "AAA",
+          "enabled": true,
+          "currency": "USD",
+          "signal": {"entry": "m12"},
+          "exits": {"atr_multiple": 2.0}
+        }""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "marketmind.live_specs.default_stocks_dir", lambda: stocks,
+    )
+    monkeypatch.setattr(
+        "marketmind.stock_specs.loader.default_stocks_dir", lambda: stocks,
+    )
+    runner = LiveTradingRunner(db_path=str(tmp_path / "lab.db"))
+    # Cockpit-only ticker in instruments must not become a trade target.
+    runner._universe.add("COCKPITONLY")
+    symbols = runner._reload_specs()
+    assert symbols == ["AAA"]
+    assert runner._trade_symbols() == ["AAA"]
+    assert "COCKPITONLY" not in runner._trade_symbols()
+    runner._store.close()
+
+
+def test_trading_symbols_helper_prefers_specs():
+    specs = [
+        stock_spec_from_payload({
+            "ticker": "MSFT",
+            "signal": {"entry": "m12"},
+            "exits": {"atr_multiple": 2.0},
+        })
+    ]
+    assert trading_symbols(specs, ["X", "Y", "Z"]) == ["MSFT"]
+
+
+# ---------------------------------------------------------------------------
+# Req 2a — gap-fill duration from last bar
+# ---------------------------------------------------------------------------
+
+def test_gap_duration_empty_uses_full_history():
+    assert gap_duration_str(None) == "5 Y"
+
+
+def test_gap_duration_from_last_bar_calendar_days():
+    last = datetime(2024, 6, 1)
+    today = date(2024, 6, 10)
+    # 9 calendar days + 5 buffer = 14 D
+    assert gap_duration_str(last, today=today, buffer_days=5) == "14 D"
+
+
+def test_gap_duration_long_gap_falls_back_to_full():
+    last = datetime(2020, 1, 1)
+    today = date(2024, 6, 1)
+    assert gap_duration_str(last, today=today) == "5 Y"
+
+
+def test_sync_gap_fill_uses_per_symbol_duration(tmp_path):
+    store = DataStore(tmp_path / "lab.db")
+    universe = Universe(store)
+    universe.add("AAA")
+    market = MarketDataService(store, universe)
+    # Recent last bar so gap-fill stays under the 365-day full-history clamp.
+    stamp = datetime.now() - timedelta(days=7)
+    store.insert_price_bars([
+        PriceBar(
+            symbol="AAA", timestamp=stamp,
+            open=10, high=11, low=9, close=10, volume=100,
+            bar_size="1 day", what_to_show="TRADES", source="TEST",
+        )
+    ])
+
+    captured = {}
+
+    class FakeAdapter:
+        def get_contract_details(self, symbol):
+            return {"con_id": 1, "exchange": "SMART", "currency": "USD"}
+
+        def fetch_historical_bars(self, symbol, duration, bar_size):
+            captured["duration"] = duration
+            captured["symbol"] = symbol
+            return [{
+                "timestamp": stamp.strftime("%Y%m%d"),
+                "open": 10, "high": 11, "low": 9, "close": 10.5, "volume": 50,
+            }]
+
+        def request_market_data(self, symbol):
+            return None
+
+    result = market.sync(
+        FakeAdapter(), symbols=["AAA"], gap_fill=True, with_quotes=False,
+    )
+    assert result["gap_fill"] is True
+    assert captured["symbol"] == "AAA"
+    assert captured["duration"].endswith(" D")
+    assert captured["duration"] != "5 Y"
+    store.close()
+
+
+# ---------------------------------------------------------------------------
+# Req 2b — propose, don't auto-submit; approve then paper
+# ---------------------------------------------------------------------------
+
+def _seed_m12_book(store: DataStore, symbol: str, session: date) -> None:
+    """Enough rising bars so m12 is true on the last completed session."""
+    n = 280
+    close = np.linspace(80.0, 120.0, n)
+    # Keep last month flatter so 12-1 (skip 21) stays positive.
+    close[-21:] = np.linspace(118.0, 119.0, 21)
+    days: list[date] = []
+    day = session
+    while len(days) < n:
+        if day.weekday() < 5:
+            days.append(day)
+        day -= timedelta(days=1)
+    days.reverse()
+    bars = []
+    for i, d in enumerate(days):
+        c = float(close[i])
+        bars.append(PriceBar(
+            symbol=symbol, timestamp=datetime(d.year, d.month, d.day),
+            open=c, high=c + 1.0, low=c - 1.0, close=c, volume=10_000,
+            bar_size="1 day", what_to_show="TRADES", source="TEST",
+        ))
+    store.insert_price_bars(bars)
+
+
+def _runner_with_book(tmp_path, monkeypatch, symbol="AAA"):
+    stocks = tmp_path / "stocks"
+    stocks.mkdir()
+    (stocks / f"{symbol}.json").write_text(
+        f"""{{
+          "ticker": "{symbol}",
+          "enabled": true,
+          "currency": "USD",
+          "signal": {{"entry": "m12"}},
+          "exits": {{"atr_multiple": 2.0}}
+        }}""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "marketmind.live_specs.default_stocks_dir", lambda: stocks,
+    )
+    monkeypatch.setattr(
+        "marketmind.stock_specs.loader.default_stocks_dir", lambda: stocks,
+    )
+    db = tmp_path / "lab.db"
+    runner = LiveTradingRunner(db_path=str(db))
+    session = date(2024, 7, 15)
+    _seed_m12_book(runner._store, symbol, session)
+    # Debt ratio so ethics can pass for equities.
+    from marketmind.data.models import FundamentalData
+    runner._store.upsert_fundamental_data(FundamentalData(
+        symbol=symbol, sector="technology", debt_to_market_cap=0.1,
+        currency="USD", source="TEST",
+    ))
+    runner._reload_specs()
+    runner._portfolio_value = 100_000.0
+    runner._running = True
+    snap = SimpleNamespace(
+        account_id="DU123",
+        net_liquidation=100_000.0,
+        total_cash_value=100_000.0,
+        currency="USD",
+    )
+    return runner, session, snap
+
+
+def test_decide_proposes_without_submit(tmp_path, monkeypatch):
+    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
+    submit = MagicMock()
+    runner._adapter.submit_order = submit
+    runner._adapter.get_positions = MagicMock(return_value=[])
+    runner._adapter.get_open_orders = MagicMock(return_value=[])
+
+    result = runner._decide(snap, session)
+    assert result["decided"] is True
+    assert result["proposed"] >= 1
+    assert result["submitted"] == 0
+    assert result["waiting"] == "validation"
+    submit.assert_not_called()
+    pending = runner.pending_propositions()
+    assert len(pending) >= 1
+    assert pending[0]["symbol"] == "AAA"
+    assert pending[0]["quantity"] >= 1
+    assert pending[0]["rationale"]
+    assert pending[0]["rank"] == 1
+    runner._store.close()
+
+
+def test_reject_proposition_no_ib_call(tmp_path, monkeypatch):
+    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
+    runner._adapter.submit_order = MagicMock()
+    runner._adapter.get_positions = MagicMock(return_value=[])
+    runner._adapter.get_open_orders = MagicMock(return_value=[])
+    runner._decide(snap, session)
+    prop = runner.pending_propositions()[0]
+    out = runner.reject_proposition(int(prop["id"]))
+    assert out["ok"] is True
+    assert out["status"] == "rejected"
+    runner._adapter.submit_order.assert_not_called()
+    assert runner.pending_propositions() == []
+    runner._store.close()
+
+
+def test_approve_proposition_submits_bracket(tmp_path, monkeypatch):
+    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
+    runner._adapter.get_positions = MagicMock(return_value=[])
+    runner._adapter.get_open_orders = MagicMock(return_value=[])
+    runner._adapter._connected = True
+    runner._adapter._ib = MagicMock()
+    runner._adapter.get_account_snapshot = MagicMock(return_value=snap)
+    runner._adapter.submit_order = MagicMock(return_value={
+        "approved": True,
+        "submitted": True,
+        "order_id": 42,
+        "entry_type": "MKT",
+        "entry_price": None,
+        "reference_price": 119.0,
+        "take_profit_order_id": None,
+        "take_profit_price": None,
+        "stop_loss_order_id": 43,
+        "stop_loss_price": 110.0,
+        "status": "Submitted",
+    })
+    runner._thread = MagicMock()
+    runner._thread.is_alive = MagicMock(return_value=True)
+
+    runner._decide(snap, session)
+    prop = runner.pending_propositions()[0]
+    out = runner.approve_proposition(int(prop["id"]))
+    assert out["ok"] is True
+    assert out["status"] == "submitted"
+    runner._adapter.submit_order.assert_called_once()
+    assert runner.pending_propositions() == []
+    runner._store.close()
+
+
+def test_journal_propositions_roundtrip(tmp_path):
+    store = DataStore(tmp_path / "j.db")
+    journal = PaperJournal(store)
+    ids = journal.record_propositions([{
+        "session_date": "2024-07-15",
+        "symbol": "MSFT",
+        "quantity": 3,
+        "entry_ref": 400.0,
+        "stop_price": 380.0,
+        "target_price": None,
+        "rationale": "m12 · close 400",
+        "strategy_key": "m12",
+        "rank": 1,
+        "score": 0.2,
+        "compliance_ok": True,
+        "compliance_note": None,
+        "account_id": "DU1",
+    }])
+    assert len(ids) == 1
+    pending = journal.pending_propositions()
+    assert pending[0]["symbol"] == "MSFT"
+    assert journal.set_proposition_status(ids[0], "rejected", note="nope")
+    assert journal.pending_propositions() == []
+    row = journal.get_proposition(ids[0])
+    assert row["status"] == "rejected"
+    assert row["note"] == "nope"
+    store.close()
+
+
+# ---------------------------------------------------------------------------
+# Req 3 — allocation figure carries name / qty / value for hover+click
+# ---------------------------------------------------------------------------
+
+def test_allocation_figure_customdata():
+    from marketmind.cockpit.tabs.trading import _allocation_figure
+
+    fig = _allocation_figure(
+        [
+            {"symbol": "AAPL", "position": 10, "market_value": 2500.0},
+            {"symbol": "MSFT", "position": 5, "market_value": 2000.0},
+        ],
+        cash=500.0,
+        currency="USD",
+    )
+    trace = fig.data[0]
+    assert list(trace.labels) == ["AAPL", "MSFT", "Cash"]
+    assert trace.customdata[0][0] == "AAPL"
+    assert trace.customdata[0][1] == 10
+    assert trace.customdata[0][2] == 2500.0
+    assert "Qty" in trace.hovertemplate
+    assert "Value" in trace.hovertemplate

@@ -30,6 +30,12 @@ Minimal shape:
   names must set `currency` to `EUR` (e.g. AIR); USD SMART can resolve the
   wrong company.
 
-The live paper runner trades enabled files in this folder and builds IB
-`Stock(...)` contracts from `currency`/`exchange`. Eligibility (sector / debt)
-lives in `ethics/exclusions.json`, not here.
+**Investable universe:** enabled files here are the only names the live
+runner may trade when this folder is non-empty. Add/remove impact names by
+editing or toggling `enabled` — there is no second CMS. Cockpit-added
+`instruments` rows stay for bar/coverage meta only.
+
+The runner builds IB `Stock(...)` contracts from `currency`/`exchange`.
+Ethics eligibility (sector / debt / ETF whitelist) lives in
+`ethics/exclusions.json` and gates BUYs at propose + Approve time — it is
+not universe membership.
