@@ -19,36 +19,32 @@ France / IBKR context, eligibility filters, cockpit UX):
 vision is kept (for context only) in
 [`docs/archive/`](docs/archive/README.md).
 
-## What it does
+## Offline review
 
-* Connects to **one** IB Gateway paper session and starts the algo on demand.
-* Reads **capital from the IBKR account via the API** — it is never a setting.
-* Gathers **contract details, 1 year of daily bars and delayed quotes** for the
-  active universe, with idempotent upserts and a per-symbol audit log.
-* Records the **original paper money once**, then one clean row per day.
-* Separates **trading P&L from interest/fees**, so a flat account earning
-  interest on idle cash never looks like a phantom trade.
-* Shows a **cash vs long-equity donut** on the first page.
-* Offers a **data-driven catalogue of long-only strategies** plus a historical
-  rule replay; only strategies the stored data can support are runnable.
-* Sends **every entry as a TP/SL bracket** — no naked orders, ever.
-* Keeps the **universe in a table**: add a ticker in the UI and ingestion,
-  coverage, strategies and the runner all pick it up. No code change.
+Run `python scripts/run_audit.py` or double-click `scripts/Audit.command` on
+macOS with the project Python environment installed. Open
+[the local review](http://127.0.0.1:8537/). The launcher makes a private
+temporary SQLite copy from the Desktop project if present, otherwise from the
+current project. Select a different file with `--source PATH`.
 
-## There is nothing to configure
+Gateway access and order submission are disabled. You can replay signals,
+change strategy decisions and discard proposals on the copy. The copy is
+discarded when the review server stops. Relaunching starts a fresh review.
 
-| | Value |
+## Paper session
+
+| Setting | Value |
 |---|---|
 | Gateway | `127.0.0.1:4002` (paper) |
-| Client id | `1` — one connection at a time |
+| Client ID | `1` · one connection at a time |
 | Market data | delayed (type 3) |
-| Take profit / stop loss | `+5%` / `−3%` from the reference price |
-| History | `1 Y` of `1 day` bars |
+| History | up to five years of daily bars, then gap fills |
 | Journal | `data/marketmind.db` |
+| Entry | individually approved DAY buy limit at the signal close |
+| Exits | GTC stop and GTC take-profit paired by OCA |
 
-All of these are plain constants in `marketmind/config.py`. Host, port, client
-id, capital and live/paper mode are **not** parameters, environment variables or
-UI inputs. There is no `.env`: nothing in the code reads one.
+The paper account supplies capital. Gateway settings are fixed in
+`marketmind/config.py`. Only the offline launcher changes the database path.
 
 Prerequisites: IB Gateway running and logged into the paper account, with
 `Configure > API > Settings > Enable ActiveX and Socket Clients`, and no other
@@ -69,36 +65,36 @@ python -m marketmind.live_trading --interval 60   # or the installed `run-bot` s
 ./scripts/install_desktop_launcher.sh   # once → Desktop .app only (custom chart icon)
 ```
 
+The Desktop launcher only reuses the same checkout, revision and server
+process. It leaves an occupied port alone and never pulls code. A previous
+cockpit can still be polling or reconnecting after a network error. During a
+side-by-side handover, `PIT_PREVIOUS_COCKPIT_PID` locks broker access until
+that process exits. Stop the old algo before closing its server.
+Set `PIT_OPEN_GATEWAY=0` to open just the cockpit.
+
 Use the project interpreter — the default `python3` has no `ib_insync`:
 
 ```bash
-/Users/badremhiouah/miniconda3/envs/py314/bin/python scripts/run_cockpit.py
+conda run -n py314 python scripts/run_cockpit.py
 ```
 
-### The daily routine
+### The three pages
 
-1. **🧪 Strategies → Sync from IBKR.** One short-lived session pulls contract
-   metadata, daily bars and delayed quotes for every active ticker, refreshes
-   the account snapshot and writes the journal row. Do this once a day.
-2. **📈 Trading → Start algo.** Connects first, reads capital from the API,
-   writes the baseline and the day row, then starts the loop. The first cycle
-   also refreshes stale data **over that same connection**. Open positions and
-   orders sent this session stay on this page.
-3. **📒 Journal.** How the paper capital moved, trading separated from interest,
-   and every bracket grouped by stock.
+1. **Strategies** shows data coverage and enabled `stocks/*.json` files
+   separately. Sync the tracked universe, check impact inputs, compare rules
+   and open the replay. Activate, pause or exclude a rule with a reason.
+   A file change requires fresh approval. A paused ticker stays paused on reload.
+2. **Trading** reads the account with the runner stopped. Start the runner
+   to refresh the same view and generate proposals. Review the quantity,
+   limit, currency, risk, stop and target before choosing **Approve** or **Discard** for each buy.
+   A discard holds for the New York session.
+3. **Journal** records strategy decisions and their parameters, proposal
+   status, order receipts, matched executions, alerts and daily account values.
+   Simulation results stay in Strategies.
 
-Only one connection may exist at a time: manual sync and Read account are
-disabled while the algo is running, and the runner does its own refresh
-instead. Stopping the algo leaves resting TP/SL brackets at IBKR, so open
-positions stay protected.
-
-## The three pages
-
-| Page | What it is for |
-|---|---|
-| **📈 Trading** | Start and stop the algo, read the account, see open positions and the orders as they go out |
-| **🧪 Strategies** | The rules, what each one still needs, the universe, debt ratios and price history |
-| **📒 Journal** | How the capital moved, orders by stock, a rule replay on past bars, and the daily rows |
+Manual sync and account reads are disabled while the runner uses the single
+Gateway connection. Stopping leaves broker orders in place and stops trailing
+updates. Check any flagged exposure or missing protection directly at IBKR.
 
 ## Data and strategies
 
@@ -109,85 +105,83 @@ so repeated syncs never duplicate history. `coverage()` reports one row per
 active instrument with bar count, freshness, quote, fundamentals and status
 (`ready` / `partial` / `empty`).
 
-IBKR **refuses `reqFundamentalData` on this paper account (error 10358)**, so
-debt-to-market-cap ratios and excluded sectors are entered from **Strategies →
-Debt ratios and sectors**. They go into the same `fundamental_data` table the
-compliance gate reads — there is no parallel source of truth. Whitelisted impact
-ETFs are exempt.
+When fundamentals are unavailable, enter verified inputs under
+**Strategies → Review impact inputs**. The runner checks the impact policy
+again at approval. Only eligible stocks and approved ETFs can be proposed.
 
-The algo sends one rule at a time. The incumbent, from `marketmind/momentum.py`,
-buys when the stock's own return from 12 months ago to 1 month ago is positive.
-The stop starts two 20-day average ranges under the entry and then follows the
-highest close since the entry. It never moves down, and there is no take-profit.
-Each buy risks 0.5% of net liquidation. A stop-out does not buy the name again
-until that reading has turned off and come back. The decision runs once per
-New York session, on the last completed daily bar.
+For each enabled file the cockpit compares six signals (m12, m6, m3, trend,
+breakout, dip) over the latest 126 completed bars. It highlights the highest
+positive simulated result for that ticker. No ranking activates a strategy.
+The simulation models a next-open fill within the limit and counts a stop
+first when both exits are touched. US shares use the local fixed-fee model.
+Other listings show gross results. Slippage, FX and manual exits are excluded.
+The same window serves for selection and comparison, so results can be optimistic.
 
-`marketmind/contest.py` may replace that incumbent. It tries a short grid —
-six entries, four stop distances, a trailing stop or a target at two or three
-times the risk, and an optional 63-session time limit — on the stored daily
-bars. The favorite is chosen on the earlier part of the history. It becomes
-the live rule only when the later part, which the choice did not see, made
-more money than the incumbent. Until the bars cover about two years, the
-incumbent keeps trading. A bar that touches both the stop and the target
-counts as the stop. Five basis points of cost are charged each way.
+The default take-profit is 5% above the signal close with a trailing stop.
+A fixed target or risk multiple in a stock file takes priority and keeps the
+stop static. The paper signal and daily simulation share these levels.
+Signal reversals and holding limits raise manual exit alerts. The runner
+preserves the bracket to avoid racing a separate sell against a protective leg.
 
-History is five years of daily bars, because the signal needs one year and a
-check on what came before needs more.
+### Test the strategy selection method
 
-`marketmind/strategy_catalog.py` still declares the other long-only rules so
-they can be studied. The runner does not send them.
+Open **Strategies → Walk-forward**. The defaults rank the six eligible signals
+by the previous calendar month's net return and reconsider the choice monthly.
+Pick a ticker, a signal pool, a ranking window and a review interval. A 20-day
+breakout and a 12-month momentum signal retain their respective histories
+even when ranked on the same month. Paused and excluded rules are omitted.
 
-| Key | Rule | Sent by the algo | Needs |
-|---|---|---|---|
-| `momentum` | 12-month return, skipping the last month | yes | 253 daily bars |
-| `trend` | Golden cross 50/200 | no | 200 daily bars |
-| `breakout` | 20-day high on above-average volume | no | 21 bars |
-| `dip` | RSI washout while above SMA50 | no | 50 bars |
-| `impact_debt` | Compliant sector and debt/MCap < 33% | no — this is the screen, not a buy | debt ratio |
+The 18 policies combine 1, 3 or 6 months of ranking history with 1, 3 or 6
+months between reviews and two scores (net return or net return minus maximum
+drawdown). Only candidates with a simulated entry in the ranking window
+compete. Enable the positive-score hurdle if a loss should preclude selection.
+Each training replay starts in cash. The forward account keeps its own cash,
+costs and holdings. A switch governs new entries only. Open positions retain
+their original exits and are marked at the close without a fictitious sale.
 
-`replay()` walks a rule over past bars using only data available at each date
-(a rule replay, **not** a full backtest).
+Each comparison uses one listing and currency, the same trading dates and
+100,000 units of simulated capital. US fees use the existing local model.
+Other listings require an explicit flat fee per execution. Simulation excludes
+FX, slippage and discretionary exits. The current eligibility screen applies to
+all historical dates. The coverage check uses stored sessions and cannot detect
+every missing exchange day.
 
-## The journal
+The first six complete months after warm-up supply the longest ranking window.
+Development needs at least 12 more months. The last 12 complete months are
+reserved for the development leader and the fixed stock-file rule. The leader
+is frozen before this period, with the same review schedule and positions.
+Use **Decision log** to inspect the ranking and the following returns. Choose
+**Reveal validation and latest selection** to inspect the reserved year.
+Revising the experiment after seeing those results weakens its independence.
+The replay shortcut changes only the selected ticker and rule in Single rules.
 
-`marketmind/journal.py` owns three tables:
+## Journal and reconciliation
 
-| Table | Contents |
-|---|---|
-| `paper_baseline` | one immutable row: original capital / cash / equity / currency, from the API |
-| `paper_daily` | one upserted row per UTC day: net liquidation, cash, equity, total change, trading P&L, interest, accrued cash, currency, order count |
-| `paper_orders` | every entry that was sent. Outcome stays open until the stop fills or the momentum exit fills. Refusals are not stored |
+`paper_portfolio` preserves one dated account reading across restarts.
+Historical `paper_daily` rows provide totals only. A missing position list
+means unknown holdings. Only a confirmed empty list with matching account
+totals shows a flat book. Historical orders remain in the reconciliation list
+until matched. Cash uses the broker total, while allocation labels the residual
+after gross equity as cash and other assets. Currency conversion requires a
+fresh broker rate. Incomplete or stale readings block entries.
 
-`record()` runs on every trading cycle, so it writes *only* to `paper_daily`
-and never appends to legacy `account_snapshots` / `portfolio_equity`.
+`paper_decisions` records the chosen rule, parameters, policy version and
+reason. `paper_propositions` reserves the individual approval before dispatch.
+An uncertain receipt blocks new submissions until reconciliation. A matching
+receipt or complete working bracket can be recovered without resending.
+`paper_orders` records the order IDs and `paper_executions` deduplicates
+fills by execution ID. Partial fills retain their net quantity. Account
+changes include trading, FX, accruals and other valuation changes.
 
-Equity = `GrossPositionValue`; cash = `NetLiquidation − equity`. The residual
-between `NetLiquidation` and `TotalCashValue` on a flat account is **accrued
-interest**, not a stock position. Journal interest is
-`AccruedCash − original_accrued_cash` (not `ΔNetLiq − trading`, which dumped FX
-into the interest column). Legacy rows without AccruedCash still get a residual
-backfill so old charts never claim the change came from trading.
+## Order checks
 
-## Orders
-
-Every submitted entry is a buy plus a GTC stop, built in
-`marketmind/broker/ib_adapter.py`:
-
-```
-BUY parent (market or limit, transmit=False, GTC)
-  └─ SELL STOP  two average ranges under the entry   (parentId, transmit=True, GTC)
-```
-
-There is no take-profit. The stop is good-til-cancelled because the position
-is held for weeks. `ref` is the bid/ask mid (falling back to last / close).
-If no reference price can be obtained, or the stop is not strictly below it,
-submission **fails instead of sending an unprotected order**. Both legs are
-sanitised for the Gateway v151 `EtradeOnly` rejection (error 10268). Orders
-still pass through the `ImpactExecutionEngine` compliance gate. When the
-12-month reading turns flat, or the close falls through the trailed stop, the
-runner cancels the stop and sells the shares. Stopping the algo leaves the
-stop resting at IBKR.
+The runner rechecks account, session, strategy version, impact inputs, cash,
+positions, orders and protection coverage. Sizing caps planned risk at 0.5%
+and position value at 20% of net liquidation, subject to available cash. A
+missing prior weekday bar blocks proposals, including after some holidays.
+A newly received ask must be above the stop and at or below the approved
+limit. Quotes can be delayed. A limit cannot guarantee execution and a stop
+cannot guarantee the exit price.
 
 ## Project layout
 
@@ -204,18 +198,19 @@ marketmind/
   universe.py                   instruments table: the scalable universe
   market_data.py                IBKR ingestion, coverage, manual fundamentals
   momentum.py                   incumbent book: 12-1 signal, ATR stop, size
-  contest.py                    walk-forward grid that may replace the incumbent
+  contest.py                    shared signal and exit rules, research grid
   strategy_catalog.py           study rules, and replay
-  journal.py                    paper_baseline / paper_daily / paper_orders
+  journal.py                    account history, decisions, receipts and fills
   data/                         SQLite store + typed models
   live_trading.py               LiveTradingRunner + CLI entry point
   cockpit/
     app.py                      three pages: Trading, Strategies, Journal
     theme.py                    shared visual system
     state.py                    process-wide runner state, refresh, data sync
-    tabs/                       overview · data_lab · strategies · trading · journal
+    tabs/                       present · future · past and shared components
 scripts/
-  run_cockpit.py                the one cockpit launcher
+  run_cockpit.py                regular cockpit launcher
+  run_audit.py                  isolated offline review
   ib_connection_probe.py        standalone connect → disconnect → reconnect + bracket test
 tests/                          unit tests + opt-in live Gateway integration tests
 data/                           local journal DB (git-ignored, created on first run)
@@ -229,38 +224,16 @@ and thread-safe, so Streamlit's script thread never manages an asyncio loop.
 `connect()` always disconnects first; graceful `IB.disconnect()` frees client
 id 1 for the next run.
 
-## Verifying
+## Offline verification
 
-```bash
-PY=/Users/badremhiouah/miniconda3/envs/py314/bin/python   # project environment
+The Desktop launcher only reuses the same checkout, revision and server
+process. It leaves an occupied port alone and never pulls code. A previous
+cockpit can still be polling or reconnecting after a network error. During a
+side-by-side handover, `PIT_PREVIOUS_COCKPIT_PID` locks broker access until
+that process exits. Stop the old algo before closing its server.
+Set `PIT_OPEN_GATEWAY=0` to open just the cockpit.
 
-$PY scripts/ib_connection_probe.py            # connect -> disconnect -> reconnect
-$PY scripts/ib_connection_probe.py --all      # + data + TP/SL bracket round trip
-$PY -m pytest tests/                          # unit tests, no Gateway needed
-MARKETMIND_IB_INTEGRATION=1 $PY -m pytest tests/test_ib_adapter.py  # live Gateway
-```
-
-The probe places a deliberately unfillable 1-share bracket, confirms IB
-acknowledges it, cancels all three legs and disconnects. No position is opened.
-
-In this workspace, keep pytest's temp dirs inside the project — the sandbox
-brokers filesystem calls under `/private/var/...` and can raise `EEXIST` /
-`ENOENT` when `mkdir` hits an existing or missing parent:
-
-```bash
-T="$PWD/.workbuddy-ai/tmp/run-$(date +%s)" && mkdir -p "$T"
-TMPDIR="$T" $PY -m pytest tests/
-```
-
-## Current state
-
-Connection, account reads, Start/Stop Algo, the honest P&L split, the clean
-journal, the scalable data layer, the strategy catalogue and the five-page
-cockpit are implemented and unit-tested. Bracket placement is verified against a
-live paper Gateway with the standalone probe.
-
-The local journal currently holds the original paper money and two daily rows,
-with **no trades**: the +56.45 change is accrued interest on idle cash, not a
-trading gain. Run a data sync to populate `price_bars` before the strategies can
-produce entries, and supply debt ratios in Compliance data before the impact
-screen will allow an equity order.
+Use the project interpreter with Streamlit 1.66.1 for the tested cockpit.
+Run `MARKETMIND_IB_INTEGRATION=0 python -m pytest -q` to include the
+Streamlit AppTest scenarios with disposable databases. Gateway integration
+tests and the standalone connection probe are outside this offline check.

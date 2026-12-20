@@ -1,23 +1,20 @@
-"""Journal — the audit trail for the paper lab.
-
-One immutable baseline, one upserted row per UTC day, one row per bracket.
-The raw browser is kept for inspection only; it never writes anything.
-"""
+"""Read-only audit tables, with no portfolio reconstruction from orders."""
 
 from __future__ import annotations
+
+import json
 
 import pandas as pd
 import streamlit as st
 
-from marketmind import config
 from marketmind.cockpit import theme
-from marketmind.cockpit.state import get_journal
 
 
 TABLES = (
-    "paper_baseline", "paper_daily", "paper_orders", "instruments",
+    "paper_decisions", "paper_propositions", "paper_orders", "paper_executions",
+    "paper_alerts", "paper_baseline", "paper_daily", "paper_portfolio", "instruments",
     "price_bars", "market_quotes", "contracts", "fundamental_data",
-    "data_updates", "positions", "orders", "executions",
+    "data_updates",
 )
 
 
@@ -27,11 +24,11 @@ def _daily_frame(rows, currency: str) -> pd.DataFrame:
         records.append({
             "Day (UTC)": row["date_utc"],
             "Net liquidation": theme.money(row["net_liquidation"], currency),
-            "Cash": theme.money(row["cash"], currency),
+            "Cash & other": theme.money(row["cash"], currency),
             "Long equity": theme.money(row["equity"], currency),
             "Total change": theme.money(row["pnl_vs_original"], currency, signed=True),
-            "Trading P&L": theme.money(row["trading_pnl"], currency, signed=True),
-            "Interest & other": theme.money(row["interest_pnl"], currency, signed=True),
+            "Trading, FX & other": theme.money(row["trading_pnl"], currency, signed=True),
+            "Accrued change": theme.money(row["interest_pnl"], currency, signed=True),
             "Realized": theme.money(row["realized_pnl"], currency),
             "Unrealized": theme.money(row["unrealized_pnl"], currency),
             "Accrued cash": theme.money(row["accrued_cash"], currency),
@@ -41,100 +38,93 @@ def _daily_frame(rows, currency: str) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
-def _price(value, currency: str) -> str:
-    return theme.money_or_dash(value, currency)
+def _table(records, empty):
+    if records:
+        st.dataframe(records, hide_index=True, width="stretch", placeholder="—")
+    else:
+        st.caption(empty)
 
 
-def render(store=None) -> None:
-    theme.page_header(
-        "Records",
-        "Journal",
-        "Original paper money, one row per UTC day, and every bracket sent "
-        "or blocked.",
-    )
+def _stamp(value):
+    return value[:19].replace("T", " ") if value else None
 
-    journal = get_journal()
-    baseline = journal.baseline()
-    currency = baseline.currency if baseline else "EUR"
-    daily = journal.daily_history()
-    orders = journal.orders(limit=250)
 
-    theme.card_row([
-        theme.card("Original paper money",
-                   theme.money(baseline.original_capital, currency)
-                   if baseline else "—",
-                   (baseline.recorded_at_utc[:10] + " · " +
-                    (baseline.account_id or "")) if baseline else "Not recorded"),
-        theme.card("Daily observations", f"{len(daily)}",
-                   "one upserted row per UTC day"),
-        theme.card("Bracket orders", f"{len(orders)}",
-                   "submissions, blocks and errors"),
-        theme.card("Last observation",
-                   daily[-1]["date_utc"] if daily else "—",
-                   "UTC day"),
-    ])
-    st.caption(f"Stored in `{config.DB_PATH}`.")
+def decisions(journal):
+    history = journal.decisions()
+    theme.section("Strategy decisions", "Manual changes · newest first")
+    rows = []
+    for row in history:
+        params = json.loads(row["parameters"])
+        rows.append({
+            "ID": row["id"], "When (UTC)": _stamp(row["at_utc"]),
+            "Symbol": row["symbol"], "Decision": row["decision"], "Rule": params["entry"],
+            "Version": params["version"], "Reason": row["reason"],
+        })
+    _table(rows, "No strategy decision recorded yet.")
+    if history:
+        with st.expander("Review stored strategy parameters"):
+            options = {r["id"]: r for r in history}
+            choice = st.selectbox("Decision ID", list(options), key="decision_details")
+            st.json(json.loads(options[choice]["parameters"]))
 
-    tabs = st.tabs(["Daily journal", "Orders", "Raw data"])
+    theme.section("Order proposals", "Approvals, refusals and expiry")
+    _table([{
+        "ID": p["id"], "Session (NY)": p["session_date"], "Symbol": p["symbol"],
+        "Status": p["status"], "Decision ID": p["decision_id"], "Rule": p["strategy_key"],
+        "Qty": p["quantity"], "Currency": p["currency"] or "Unknown",
+        "Reference": p["entry_ref"], "Stop": p["stop_price"], "Target": p["target_price"],
+        "Reason": p["note"] or p["compliance_note"], "Order ref": p["order_ref"],
+        "Dispatch started (UTC)": _stamp(p["dispatch_at_utc"]),
+        "Resolved (UTC)": _stamp(p["resolved_at_utc"]), "Signal": p["rationale"],
+    } for p in journal.propositions()], "No order proposal on record.")
 
-    with tabs[0]:
-        theme.section("Daily evolution", "Trading P&L is never mixed with interest")
-        if daily:
-            frame = _daily_frame(daily, currency)
+
+def _outcome(row):
+    if row["status"].lower() in ("error", "failed", "rejected", "blocked"):
+        return "—"
+    if row["outcome"] != "open":
+        return row["outcome"].replace("_", " ").title()
+    if row["exit_filled"] > 0:
+        return "Partial exit"
+    if row["entry_filled"] > 0:
+        return "Entry fills recorded"
+    return "Awaiting reconciliation"
+
+
+def orders(journal):
+    theme.section("Orders & results", "Recorded amounts by contract currency · before commissions")
+    rows = journal.orders(limit=-1)
+    _table([{
+        "When (UTC)": _stamp(r["timestamp_utc"]), "Symbol": r["symbol"],
+        "Status at send": r["status"], "Outcome": _outcome(r),
+        "Currency": r["currency"] or "Unknown", "Qty": r["quantity"],
+        "Entry fills": r["entry_filled"] or None, "Exit fills": r["exit_filled"] or None,
+        "Net fills": r["remaining"] if r["entry_filled"] else None,
+        "Entry VWAP": r["entry_price"] if r["entry_filled"] else None,
+        "Exit VWAP": r["exit_price"] if r["exit_filled"] else None,
+        "Recorded P&L": r["result_pnl"], "Proposal ID": r["proposition_id"],
+        "Entry ID": r["entry_order_id"], "TP ID": r["take_profit_order_id"],
+        "SL ID": r["stop_loss_order_id"], "Note": r["note"],
+    } for r in rows], "No order attempts recorded.")
+    if rows:
+        st.caption("Legacy results may lack execution details or currency. "
+                   "Only the portfolio reading confirms holdings.")
+    theme.section("Executions", "Matched broker fills")
+    _table([{
+        "When (UTC)": _stamp(r["at_utc"]), "Symbol": r["symbol"], "Leg": r["leg"],
+        "Qty": r["quantity"], "Currency": r["currency"] or "Unknown", "Price": r["price"],
+        "Order ID": r["order_id"], "Execution ID": r["exec_id"],
+    } for r in journal.executions()], "No matched execution details on record.")
+
+
+def raw_tables(store):
+    with st.expander("Inspect raw tables"):
+        table = st.selectbox("Table", TABLES, key="journal_browser_table")
+        cursor = store.conn.execute(f"SELECT * FROM {table} ORDER BY rowid DESC LIMIT 100")
+        rows = cursor.fetchall()
+        if rows:
+            frame = pd.DataFrame(rows, columns=[d[0] for d in cursor.description])
             st.dataframe(frame, width="stretch", hide_index=True)
-            st.download_button(
-                "Download daily journal (CSV)",
-                data=pd.DataFrame(daily).to_csv(index=False).encode("utf-8"),
-                file_name="paper_daily.csv", mime="text/csv",
-            )
+            st.caption("Up to 100 rows from the local database.")
         else:
-            theme.empty("No daily rows yet",
-                        "Read the account from IBKR or start the algo.")
-
-    with tabs[1]:
-        theme.section("Every order sent", "A buy and the stop that protects it")
-        if orders:
-            st.dataframe(pd.DataFrame([{
-                "When (UTC)": o["timestamp_utc"][:19].replace("T", " "),
-                "Symbol": o["symbol"],
-                "Side": o["side"],
-                "Qty": o["quantity"],
-                "Entry id": o["entry_order_id"],
-                "Entry": o["entry_type"],
-                "Reference": _price(o["reference_price"], currency),
-                "TP id": o["take_profit_order_id"],
-                "Take profit": _price(o["take_profit_price"], currency),
-                "SL id": o["stop_loss_order_id"],
-                "Stop loss": _price(o["stop_loss_price"], currency),
-                "Status": str(o["status"] or "").title(),
-                "Note": o["note"],
-            } for o in orders]), width="stretch", hide_index=True)
-            st.caption(
-                "A blocked row means the impact screen refused the entry "
-                "(usually a missing debt ratio). An error row means IBKR "
-                "rejected or could not price the bracket."
-            )
-        else:
-            theme.empty("No orders yet",
-                        "Nothing is invented: the table stays empty until a "
-                        "bracket is really submitted.")
-
-    with tabs[2]:
-        theme.section("Raw data browser", "Read-only inspection of the SQLite store")
-        c1, c2 = st.columns([3, 1])
-        table = c1.selectbox("Table", TABLES, key="journal_browser_table")
-        limit = c2.slider("Rows", 10, 500, 50, key="journal_browser_limit")
-        try:
-            cursor = store.conn.execute(
-                f"SELECT * FROM {table} ORDER BY rowid DESC LIMIT ?", (limit,)
-            )
-            rows = cursor.fetchall()
-            columns = [d[0] for d in cursor.description]
-            if rows:
-                st.dataframe(pd.DataFrame(rows, columns=columns),
-                             width="stretch", hide_index=True)
-                st.caption(f"{len(rows)} rows from `{table}` (newest first)")
-            else:
-                theme.empty(f"`{table}` is empty", "Nothing stored for this table yet.")
-        except Exception as exc:  # noqa: BLE001
-            st.error(f"Could not read `{table}`: {exc}")
+            st.caption("No data in this table.")

@@ -254,9 +254,7 @@ def share_quantity(equity: float, entry: float, stop: float, *,
     """Shares so the stop risks ``risk_fraction`` of equity, within two caps.
 
     The notional cap stops a very tight stop from buying the whole account.
-    Cash, when it is known and positive, stops an order the account cannot
-    pay. Equity and the stop distance are treated as the same unit. On a euro
-    account buying dollar stocks that is slightly conservative.
+    All inputs must be in contract currency. Only simulations may omit cash.
     """
     try:
         equity_f = float(equity)
@@ -278,8 +276,9 @@ def share_quantity(equity: float, entry: float, stop: float, *,
             cash_f = float(cash)
         except (TypeError, ValueError):
             cash_f = 0.0
-        if math.isfinite(cash_f) and cash_f > 0:
-            limits.append(math.floor(cash_f * 0.98 / entry_f))
+        if not math.isfinite(cash_f) or cash_f <= 0:
+            return 0
+        limits.append(math.floor(cash_f * 0.98 / entry_f))
     return max(0, min(limits))
 
 

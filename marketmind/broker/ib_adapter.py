@@ -14,7 +14,7 @@ and disconnect all happen on that same loop. Callers (Streamlit, the runner
 thread, tests) only ever call synchronous methods; those methods submit a
 *factory* to the IB loop and block on the result with a hard timeout.
 
-A long entry is a parent buy plus a GTC stop child. There is no take-profit.
+A long entry has both GTC stop and take-profit children.
 The stop price is chosen by the caller (two average ranges under the entry).
 A close is a market sell of shares already held. A buy with no reference
 price, or a stop that is not below that price, is refused.
@@ -46,6 +46,7 @@ from ib_insync import (
 from marketmind.broker.contracts import Listing, ListingBook, make_stock
 from marketmind.compliance.engine import ExecutionDecision, ImpactExecutionEngine
 from marketmind.data.models import AccountSnapshot
+from marketmind.portfolio import Portfolio, fresh
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,7 @@ def format_gateway_error(exc: BaseException) -> str:
 
     Read Account / Start Algo surface this string in the cockpit. Classify the
     common paper-session failures (port refused, handshake timeout, client id
-    busy) so the Trading tab tells Badre what to do next.
+    busy) so the Trading tab shows the operator what to do next.
     """
     host = config.IBKR_HOST
     port = config.IBKR_PORT
@@ -215,10 +216,8 @@ def build_protected_entry(ib: IB, action: str, quantity: float,
                           ) -> Tuple[IBOrder, IBOrder, IBOrder]:
     """Parent buy plus mandatory GTC take-profit and GTC stop sells.
 
-    Both exit legs cover the full quantity. They share an OCA group so a fill
-    on either cancels the other — the position is never left half-protected.
-    The stop transmits last and releases the whole bracket. Day orders are
-    refused: a GTC stop keeps the shares covered overnight.
+    Both exit legs cover the full quantity and share an OCA group. The stop
+    transmits last. Paper proposals use a DAY parent and GTC sell orders.
     """
     if target_price is None or float(target_price) <= 0:
         raise ValueError("every buy requires a take-profit target_price")
@@ -425,8 +424,11 @@ class IBKRAdapter:
         connect_timeout: float = 8.0,
         op_timeout: float = 15.0,
         listings: Optional[ListingBook] = None,
+        claim_entry: Optional[Callable] = None,
     ) -> None:
         self._engine = engine or ImpactExecutionEngine(auto_submit=False)
+        self._claim_entry = claim_entry
+        self._updates = {}
         self._account: Optional[str] = None   # discovered from managedAccounts()
         self._connect_timeout = float(connect_timeout)
         self._op_timeout = float(op_timeout)
@@ -562,9 +564,15 @@ class IBKRAdapter:
     # Connect / disconnect / reconnect
     # ------------------------------------------------------------------
 
+    def _account_update(self, value):
+        if not value.modelCode:
+            self._updates[(value.account, value.tag, value.currency)] = datetime.now(timezone.utc)
+
     async def _connect_on_loop(self) -> ConnectionInfo:
         """Handshake, executed entirely on the IB loop."""
         ib = IB()
+        self._updates.clear()
+        ib.accountValueEvent += self._account_update
         errors: List[tuple[int, str]] = []
 
         def on_error(_req_id, code, message, _contract):
@@ -616,6 +624,10 @@ class IBKRAdapter:
         self._connected = True
 
         accounts = list(ib.managedAccounts() or [])
+        if (len(accounts) != 1 or not accounts[0].startswith("D")
+                or self._account and self._account != accounts[0]):
+            self._safe_disconnect(ib)
+            raise RuntimeError("Expected the same single paper account")
         if not self._account and accounts:
             self._account = accounts[0]
         info = ConnectionInfo(
@@ -674,6 +686,10 @@ class IBKRAdapter:
         Always tears down any previous session first, then makes a single
         handshake attempt and proves the session really serves account data.
         """
+        if config.AUDIT_MODE:
+            raise RuntimeError("Offline audit · Gateway disabled")
+        if config.previous_cockpit_active():
+            raise RuntimeError("Previous cockpit still owns the paper session")
         with self._lock:
             self.disconnect()
             self._last_error = None
@@ -733,15 +749,42 @@ class IBKRAdapter:
 
     def _read_account_snapshot(self) -> AccountSnapshot:
         ib = self._require_ib()
-        values = ib.accountValues()
-        if not values:
-            raise RuntimeError("IBKR returned no account values")
-        # Resolve the real account currency BEFORE reading numeric tags, so a
-        # missing BASE row cannot make USD AccruedCash/UnrealizedPnL win over
-        # the EUR cash ledger this paper account actually uses.
-        currency = _infer_base_currency(values, default="USD")
-        kwargs = {name: _pick_tag(values, tags, prefer=currency)
-                  for name, tags in _ACCOUNT_TAGS.items()}
+        values = [v for v in ib.accountValues(self._account) if not v.modelCode]
+        bases = {v.currency for v in values if v.tag == "NetLiquidation"
+                 and len(v.currency) == 3 and v.currency not in _TEXT_SENTINELS}
+        bases.update(v.value for v in values if v.currency == "BASE"
+                     and v.tag in ("RealCurrency", "$LEDGER-RealCurrency")
+                     and len(v.value) == 3 and v.value not in _TEXT_SENTINELS)
+        if len(bases) != 1:
+            raise RuntimeError("Missing or ambiguous account currency")
+        currency = bases.pop()
+        # Never substitute the first foreign sleeve for a missing total.
+        base = [v for v in values if v.currency in ("BASE", currency)]
+        kwargs = {}
+        for name, tags in _ACCOUNT_TAGS.items():
+            required = name in {"net_liquidation", "total_cash_value",
+                                "gross_position_value", "available_funds"}
+            # Prefer account totals to per-currency ledger alternatives. Check
+            # the timestamp of each selected value, not the last socket event.
+            # Currency-specific ledger rows cover a sleeve only. A summary
+            # fallback must be explicitly marked BASE.
+            chosen = next((v for tag in tags for ccy in ("BASE", currency)
+                           for v in base if v.tag == tag and v.currency == ccy
+                           and (tag == tags[0] or ccy == "BASE")), None)
+            number = _maybe_num(chosen.value) if chosen else None
+            if required:
+                if number is None or abs(number) >= 1e100:
+                    raise RuntimeError(f"Missing or invalid account value · {name}")
+                stamp = self._updates.get((chosen.account, chosen.tag, chosen.currency))
+                if not fresh(stamp):
+                    raise RuntimeError(f"Stale account value · {name}")
+            kwargs[name] = number or 0.0
+        kwargs["exchange_rates"] = {
+            v.currency: _num(v.value) for v in values
+            if v.tag in ("ExchangeRate", "$LEDGER-ExchangeRate")
+            and fresh(self._updates.get((v.account, v.tag, v.currency)))
+            and 0 < _num(v.value) < 1e8
+        }
         kwargs["total_positions_value"] = kwargs["gross_position_value"]
         kwargs["currency"] = currency
         return AccountSnapshot(
@@ -825,10 +868,12 @@ class IBKRAdapter:
     async def _snapshot_ticker(ib: IB, contract) -> Any:
         # snapshot=True ends the subscription itself; cancelMktData afterwards
         # would only produce a spurious IB error 300.
+        requested = datetime.now(timezone.utc)
         ticker = ib.reqMktData(contract, "", True, False)
         for _ in range(25):
             await asyncio.sleep(0.2)
-            if _num(ticker.marketPrice()) > 0:
+            if (ticker.time and ticker.time >= requested
+                    and _num(ticker.ask) > 0 and _num(ticker.bid) > 0):
                 break
         return ticker
 
@@ -852,6 +897,8 @@ class IBKRAdapter:
         return {
             "symbol": symbol,
             "con_id": contract.conId,
+            "timestamp_utc": getattr(ticker, "time", None),
+            "currency": contract.currency,
             "bid": _non_negative(ticker.bid),
             "ask": _non_negative(ticker.ask),
             "last": _non_negative(ticker.last),
@@ -893,73 +940,93 @@ class IBKRAdapter:
         return self._submit(lambda: self._contract_info_on_loop(symbol),
                             timeout=self._op_timeout)
 
+    def _position_rows(self, ib, positions=None):
+        marks = {p.contract.conId: p for p in ib.portfolio()
+                 if getattr(p, "account", None) == self._account}
+        if positions is None:
+            positions = list(ib.positions()) or list(marks.values())
+        rows = []
+        for p in positions:
+            if getattr(p, "account", None) != self._account or p.position == 0:
+                continue
+            contract = p.contract
+            item = marks.get(contract.conId)
+            if item and item.position != p.position:
+                item = None
+            rows.append({
+                "symbol": contract.symbol, "con_id": contract.conId,
+                "sec_type": getattr(contract, "secType", "STK"),
+                "exchange": getattr(contract, "primaryExchange", None),
+                "currency": contract.currency, "position": float(p.position),
+                "avg_cost": _maybe_num(getattr(p, "avgCost", getattr(p, "averageCost", None))),
+                "market_price": _maybe_num(getattr(item, "marketPrice", None)),
+                "market_value": _maybe_num(getattr(item, "marketValue", None)),
+                "unrealized_pnl": _maybe_num(getattr(item, "unrealizedPNL", None)),
+            })
+        return rows
+
     def get_positions(self) -> List[Dict[str, Any]]:
-        """Open positions with market value when IBKR provides it.
+        return self._submit(lambda: self._position_rows(self._require_ib()))
 
-        Prefer ``ib.portfolio()`` (PortfolioItem has ``marketValue``). Bare
-        ``ib.positions()`` Position objects have no valuation fields — using
-        them alone made Allocation-by-stock treat every long as ~0 vs cash
-        and the donut looked cash-only right after Start Algo.
-        """
+    async def _portfolio_on_loop(self):
         ib = self._require_ib()
+        # Wait for both end markers. Freeze values together on the IB loop.
+        # Refresh unchanged cash/position tags too. Cancel only this request's
+        # subscription and keep the original connection's feeds intact.
+        request_id = ib.client.getReqId()
+        complete = ib.wrapper.startReq(request_id)
+        ib.client.reqAccountUpdatesMulti(request_id, self._account, "", False)
+        try:
+            await complete
+        finally:
+            ib.client.cancelAccountUpdatesMulti(request_id)
+        balances, working = await asyncio.gather(
+            ib.reqPositionsAsync(), ib.reqAllOpenOrdersAsync(), return_exceptions=True)
+        snap = self._read_account_snapshot()
+        errors = [str(r) for r in (balances, working) if isinstance(r, Exception)]
+        positions = self._position_rows(ib, balances) if isinstance(balances, list) else None
+        if positions is not None:
+            reported = {p["con_id"]: p["position"] for p in positions}
+            marked = {p.contract.conId: p.position for p in ib.portfolio()
+                      if p.account == self._account and p.position}
+            if any(reported.get(k) != v for k, v in marked.items()):
+                errors.append("Portfolio and position feeds disagree")
+                positions = None
+        orders = None
+        if isinstance(working, list):
+            # This ib_insync version returns Order objects from reqAllOpenOrders.
+            # Join against its Trade cache for contract and status.
+            def key(item):
+                order = getattr(item, "order", item)
+                return order.clientId, order.orderId, order.permId
+            requested = {key(item) for item in working}
+            trades = list(ib.openTrades())
+            if requested == {key(t) for t in trades}:
+                orders = self._order_rows(trades)
+            else:
+                errors.append("Working orders changed during read")
+        return Portfolio(snapshot=snap, positions=positions, orders=orders,
+                         error=" · ".join(errors))
 
-        def _read() -> List[Dict[str, Any]]:
-            portfolio = list(ib.portfolio())
-            if portfolio:
-                rows: List[Dict[str, Any]] = []
-                for p in portfolio:
-                    qty = _num(p.position)
-                    avg = _num(getattr(p, "averageCost", None)
-                               or getattr(p, "avgCost", 0.0))
-                    mkt = _num(getattr(p, "marketValue", 0.0))
-                    if mkt == 0.0 and qty and avg:
-                        mkt = qty * avg
-                    contract = p.contract
-                    rows.append({
-                        "symbol": contract.symbol,
-                        "con_id": contract.conId,
-                        "exchange": getattr(contract, "primaryExchange", None),
-                        "currency": contract.currency,
-                        "position": qty,
-                        "avg_cost": avg,
-                        "market_price": _num(getattr(p, "marketPrice", 0.0)),
-                        "market_value": mkt,
-                        "unrealized_pnl": _num(
-                            getattr(p, "unrealizedPNL", 0.0)),
-                    })
-                return rows
-
-            # Fallback before portfolio events arrive: cost ≈ value.
-            return [
-                {
-                    "symbol": p.contract.symbol,
-                    "con_id": p.contract.conId,
-                    "exchange": getattr(p.contract, "primaryExchange", None),
-                    "currency": p.contract.currency,
-                    "position": _num(p.position),
-                    "avg_cost": _num(p.avgCost),
-                    "market_price": _num(getattr(p, "marketPrice", 0.0)),
-                    "market_value": (
-                        _num(getattr(p, "marketValue", 0.0))
-                        or (_num(p.position) * _num(p.avgCost))
-                    ),
-                    "unrealized_pnl": _num(
-                        getattr(p, "unrealizedPNL", 0.0)),
-                }
-                for p in ib.positions()
-            ]
-
-        return self._submit(_read, timeout=self._op_timeout)
+    def get_portfolio(self) -> Portfolio:
+        return self._submit(self._portfolio_on_loop)
 
     def get_open_orders(self) -> List[Dict[str, Any]]:
-        ib = self._require_ib()
-        trades = self._submit(lambda: list(ib.openTrades()),
-                              timeout=self._op_timeout)
+        return self._submit(lambda: self._order_rows(self._require_ib().openTrades()))
+
+    def _order_rows(self, trades):
         result = []
         for trade in trades:
             order = trade.order
             contract = trade.contract
+            if order.account and order.account != self._account:
+                continue
             result.append({
+                "currency": contract.currency,
+                "client_id": order.clientId,
+                "account_id": order.account or self._account,
+                "reference": order.orderRef,
+                "oca": order.ocaGroup,
                 "order_id": order.orderId,
                 "parent_id": getattr(order, "parentId", 0),
                 "symbol": getattr(contract, "symbol", "") if contract else "",
@@ -969,8 +1036,8 @@ class IBKRAdapter:
                 "order_type": order.orderType,
                 "quantity": _num(order.totalQuantity),
                 "filled_quantity": _num(trade.orderStatus.filled),
-                "limit_price": _maybe_num(getattr(order, "lmtPrice", None)),
-                "stop_price": _maybe_num(getattr(order, "auxPrice", None)),
+                "limit_price": _maybe_num(order.lmtPrice) if "LMT" in order.orderType else None,
+                "stop_price": _maybe_num(order.auxPrice) if "STP" in order.orderType else None,
                 "avg_fill_price": _maybe_num(getattr(trade.orderStatus, "avgFillPrice", None)),
                 "status": trade.orderStatus.status,
                 "time_in_force": getattr(order, "tif", None),
@@ -1001,14 +1068,23 @@ class IBKRAdapter:
 
         ib = self._require_ib()
         window = ExecutionFilter()
-        # IB reads this as local gateway time: yyyymmdd-hh:mm:ss.
+        window.acctCode = self._account
+        # Include the approval window preceding the acknowledgement timestamp.
         moment = since if since.tzinfo else since.replace(tzinfo=timezone.utc)
-        window.time = moment.astimezone(timezone.utc).strftime("%Y%m%d-%H:%M:%S")
+        from datetime import timedelta
+        window.time = (moment.astimezone(timezone.utc) - timedelta(minutes=1)).strftime(
+            "%Y%m%d-%H:%M:%S")
         fills = await ib.reqExecutionsAsync(window)
         rows = []
         for fill in fills:
             execution = fill.execution
             rows.append({
+                "exec_id": execution.execId,
+                "client_id": execution.clientId,
+                "time": execution.time,
+                "account_id": execution.acctNumber,
+                "currency": fill.contract.currency,
+                "reference": execution.orderRef,
                 "order_id": execution.orderId,
                 "symbol": fill.contract.symbol,
                 "side": execution.side,
@@ -1053,21 +1129,11 @@ class IBKRAdapter:
             raise RuntimeError(f"unknown contract {order_intent.symbol}")
 
         ticker = await self._snapshot_ticker(ib, contract)
-        reference = self.reference_price(ticker, order_intent.limit_price)
-        if reference is None:
-            raise RuntimeError(
-                f"no market price for {order_intent.symbol} — refusing to send "
-                "a buy without a stop"
-            )
-        if order_intent.side.value == "BUY":
-            if order_intent.stop_price is None:
-                raise RuntimeError(
-                    f"refusing buy for {order_intent.symbol} without a stop loss"
-                )
-            if order_intent.target_price is None:
-                raise RuntimeError(
-                    f"refusing buy for {order_intent.symbol} without a take profit"
-                )
+        reference = _maybe_num(ticker.ask)
+        if (not reference or not fresh(ticker.time, 30)
+                or not order_intent.stop_price < reference <= order_intent.limit_price):
+            return {"approved": False, "submitted": False,
+                    "rejection_reason": "Quote unavailable or outside approved bracket"}
         stop = protective_stop(reference, order_intent.stop_price)
         target_level = limit_target(reference, order_intent.target_price)
         parent, stop_loss, target = build_protected_entry(
@@ -1076,6 +1142,16 @@ class IBKRAdapter:
             target_price=target_level,
         )
 
+        parent.tif = "DAY"
+        for leg in (parent, target, stop_loss):
+            leg.orderRef = order_intent.order_ref
+        for child in (target, stop_loss):
+            child.ocaType = 2  # reduce remaining quantity on partial fills
+        if (contract.symbol != order_intent.symbol or contract.secType != "STK"
+                or not self._claim_entry or not await asyncio.to_thread(
+                    self._claim_entry, order_intent, self._account, contract.currency)):
+            return {"approved": False, "submitted": False,
+                    "rejection_reason": "Missing, changed or consumed approval"}
         errors: List[tuple[int, str]] = []
 
         def on_error(_req_id, code, message, _contract):
@@ -1084,8 +1160,8 @@ class IBKRAdapter:
         ib.errorEvent += on_error
         try:
             parent_trade = ib.placeOrder(contract, parent)
-            ib.placeOrder(contract, target)
-            ib.placeOrder(contract, stop_loss)
+            target_trade = ib.placeOrder(contract, target)
+            stop_trade = ib.placeOrder(contract, stop_loss)
             logger.info(
                 "ENTRY SENT %s %s %s: id=%s ref=%.2f stop=%.2f (id=%s) "
                 "target=%.2f (id=%s)",
@@ -1093,7 +1169,11 @@ class IBKRAdapter:
                 order_intent.quantity, parent.orderId, reference,
                 stop, stop_loss.orderId, target_level, target.orderId,
             )
-            status = await self._await_status(parent_trade, errors, "entry")
+            status, _, _ = await asyncio.gather(
+                self._await_status(parent_trade, errors, "entry"),
+                self._await_status(stop_trade, errors, "stop"),
+                self._await_status(target_trade, errors, "target"),
+            )
             # MarketOrder.lmtPrice is 0.0 — treat as unknown so the journal
             # keeps reference_price as the stopped-path avg-cost fallback.
             raw_entry = _maybe_num(getattr(parent, "lmtPrice", None))
@@ -1168,6 +1248,10 @@ class IBKRAdapter:
                     "rejection_reason": "BUY requires target_price (take profit)",
                 }
 
+        if (config.gateway_blocked() or order_intent.side.value != "BUY" or not self._claim_entry
+                or not order_intent.order_ref or not order_intent.limit_price):
+            return {"approved": False, "submitted": False, "order_id": None,
+                    "rejection_reason": "A reserved individual paper approval is required"}
         decision: ExecutionDecision = self._engine.submit(order_intent)
         if not decision.verdict.approved:
             return {
@@ -1189,6 +1273,8 @@ class IBKRAdapter:
             raise RuntimeError(
                 f"Failed to submit entry for {order_intent.symbol} to IBKR: {exc}"
             ) from exc
+        if result.get("submitted") is False:
+            return result
         if result.get("take_profit_order_id") is None or (
             result.get("stop_loss_order_id") is None
         ):
@@ -1237,7 +1323,10 @@ class IBKRAdapter:
         def _modify() -> bool:
             ib = self._require_ib()
             for trade in list(ib.openTrades()):
-                if trade.order.orderId != order_id or trade.isDone():
+                if (trade.order.orderId != order_id or trade.isDone()
+                        or trade.order.clientId != config.IBKR_CLIENT_ID
+                        or trade.order.action != "SELL" or trade.order.orderType != "STP"
+                        or trade.order.auxPrice >= level):
                     continue
                 trade.order.auxPrice = level
                 trade.order.tif = "GTC"
@@ -1265,40 +1354,26 @@ class IBKRAdapter:
         if level <= 0:
             raise ValueError(f"invalid take-profit {target_price!r}")
 
-        stop_trade = None
-        if stop_order_id is not None:
-            for trade in list(ib.openTrades()):
-                if trade.order.orderId == int(stop_order_id) and not trade.isDone():
-                    stop_trade = trade
-                    break
-            if stop_trade is None:
-                # Fall back to symbol match when the journal id is stale.
-                for trade in list(ib.openTrades()):
-                    if (
-                        getattr(trade.contract, "symbol", None) == symbol
-                        and trade.order.action == "SELL"
-                        and trade.order.orderType in {"STP", "STP LMT", "TRAIL"}
-                        and not trade.isDone()
-                    ):
-                        stop_trade = trade
-                        break
-
-        oca_group = ""
-        # IB rejects a new OCA member whose ocaType differs from the group's.
-        oca_type = 1
-        if stop_trade is not None:
-            oca_group = str(getattr(stop_trade.order, "ocaGroup", "") or "")
-            existing_type = int(getattr(stop_trade.order, "ocaType", 0) or 0)
-            if existing_type > 0:
-                oca_type = existing_type
-        if not oca_group:
-            oca_group = f"mm-repair-{ib.client.getReqId()}"
-            if stop_trade is not None:
-                stop_trade.order.ocaGroup = oca_group
-                stop_trade.order.ocaType = oca_type
-                stop_trade.order.tif = "GTC"
-                clean_legacy_order_fields(stop_trade.order)
-                ib.placeOrder(stop_trade.contract, stop_trade.order)
+        # Never manufacture an exit from a journal row. Require an actual
+        # matching long and a single confirmed stop already in an OCA group.
+        positions = [p for p in await ib.reqPositionsAsync()
+                     if p.account == self._account and p.contract.conId == contract.conId]
+        await ib.reqAllOpenOrdersAsync()
+        sells = [t for t in ib.openTrades() if t.contract.conId == contract.conId
+                 and t.order.action == "SELL"]
+        if (len(positions) != 1 or positions[0].position != quantity
+                or quantity <= 0 or len(sells) != 1):
+            raise RuntimeError("Review position and exits in Gateway before repair")
+        trade = sells[0]
+        stop = trade.order
+        if (stop.orderId != stop_order_id or stop.clientId != config.IBKR_CLIENT_ID
+                or stop.orderType != "STP" or stop.tif != "GTC" or not stop.ocaGroup
+                or stop.ocaType not in (1, 2) or trade.orderStatus.status not in _ACCEPTED_STATUSES
+                or stop.totalQuantity - trade.orderStatus.filled != quantity
+                or not 0 < stop.auxPrice < level):
+            raise RuntimeError("Cannot safely link the target. Check the existing stop at IBKR")
+        oca_group = stop.ocaGroup
+        oca_type = stop.ocaType
 
         target = LimitOrder("SELL", float(quantity), level)
         target.orderId = ib.client.getReqId()
@@ -1319,61 +1394,7 @@ class IBKRAdapter:
         ib.errorEvent += on_error
         try:
             trade = ib.placeOrder(contract, target)
-            try:
-                status = await self._await_status(trade, errors, "take-profit")
-            except RuntimeError as exc:
-                # If OCA still mismatches, cancel the resting stop and place a
-                # fresh TP+SL pair that shares one OCA group (brief uncovered
-                # window is preferable to a naked long with no take-profit).
-                if "OCA" not in str(exc) or stop_trade is None:
-                    raise
-                logger.warning(
-                    "OCA mismatch for %s — recreating TP+SL pair: %s",
-                    symbol, exc,
-                )
-                stop_price = float(
-                    getattr(stop_trade.order, "auxPrice", 0.0) or 0.0
-                )
-                if stop_price <= 0:
-                    raise
-                ib.cancelOrder(stop_trade.order)
-                await asyncio.sleep(0.5)
-                fresh_group = f"mm-repair-{ib.client.getReqId()}"
-                fresh_tp = LimitOrder("SELL", float(quantity), level)
-                fresh_tp.orderId = ib.client.getReqId()
-                fresh_tp.transmit = False
-                fresh_tp.tif = "GTC"
-                fresh_tp.outsideRth = False
-                fresh_tp.ocaGroup = fresh_group
-                fresh_tp.ocaType = 1
-                clean_legacy_order_fields(fresh_tp)
-                new_stop = StopOrder(
-                    "SELL", float(quantity), stop_price,
-                    orderId=ib.client.getReqId(), transmit=True,
-                )
-                new_stop.ocaGroup = fresh_group
-                new_stop.ocaType = 1
-                new_stop.tif = "GTC"
-                new_stop.outsideRth = False
-                clean_legacy_order_fields(new_stop)
-                if self._account:
-                    new_stop.account = self._account
-                    fresh_tp.account = self._account
-                errors.clear()
-                tp_trade = ib.placeOrder(contract, fresh_tp)
-                stop_placed = ib.placeOrder(contract, new_stop)
-                status = await self._await_status(
-                    tp_trade, errors, "take-profit",
-                )
-                await self._await_status(stop_placed, errors, "stop-loss")
-                return {
-                    "order_id": fresh_tp.orderId,
-                    "status": status,
-                    "take_profit_price": level,
-                    "oca_group": fresh_group,
-                    "stop_loss_order_id": new_stop.orderId,
-                    "stop_loss_price": stop_price,
-                }
+            status = await self._await_status(trade, errors, "take-profit")
             return {
                 "order_id": target.orderId,
                 "status": status,

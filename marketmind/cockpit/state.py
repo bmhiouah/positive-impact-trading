@@ -15,6 +15,8 @@ connection settings — the lab always uses the one fixed paper session.
 from __future__ import annotations
 
 import logging
+import threading
+from functools import wraps
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -25,6 +27,8 @@ from marketmind import config
 from marketmind.data import DataStore
 from marketmind.journal import PaperJournal
 from marketmind.live_trading import LiveTradingRunner
+from marketmind.live_specs import load_live_specs
+from marketmind.portfolio import observe
 from marketmind.market_data import MarketDataService
 
 logger = logging.getLogger(__name__)
@@ -45,8 +49,7 @@ class CockpitState:
     cycle_count: int = 0
     last_cycle_at: Optional[str] = None
     db_path: str = config.DB_PATH
-    live_snapshot: Optional[Any] = field(default=None, repr=False)
-    snapshot_at: Optional[str] = field(default=None, repr=False)
+    gateway_lock: Any = field(default_factory=threading.RLock, repr=False)
     refresh_error: Optional[str] = None
     last_sync: Optional[Dict[str, Any]] = None
     sync_error: Optional[str] = None
@@ -73,7 +76,9 @@ def get_journal() -> PaperJournal:
 @st.cache_resource
 def get_market() -> MarketDataService:
     """One universe + one ingestion service, shared by every page."""
-    return MarketDataService(get_store())
+    market = MarketDataService(get_store())
+    market.universe.ensure_from_specs(load_live_specs()[0])
+    return market
 
 
 def get_state() -> CockpitState:
@@ -108,6 +113,21 @@ def sync_status(state: Optional[CockpitState] = None) -> CockpitState:
     return state
 
 
+def _single_gateway(action):
+    """Serialize lifecycle changes across simultaneous browser sessions."""
+    @wraps(action)
+    def wrapped(*args, **kwargs):
+        state = get_state()
+        if config.gateway_blocked():
+            state.ibkr_last_error = ("Offline audit · Gateway disabled" if config.AUDIT_MODE
+                                     else "Previous cockpit still owns the paper session")
+            return False
+        with state.gateway_lock:
+            return action(*args, **kwargs)
+    return wrapped
+
+
+@_single_gateway
 def stop_algo() -> None:
     """Stop the trading thread and close the IBKR API session cleanly."""
     state = get_state()
@@ -118,6 +138,7 @@ def stop_algo() -> None:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Error while stopping algo: %s", exc)
             state.ibkr_last_error = str(exc)
+            return
 
     state.algo_runner = None
     state.algo_running = False
@@ -130,6 +151,7 @@ def stop_algo() -> None:
     state.ibkr_server_version = None
 
 
+@_single_gateway
 def start_algo(
     db_path: str = config.DB_PATH,
     poll_interval: float = config.POLL_INTERVAL,
@@ -140,7 +162,12 @@ def start_algo(
     On failure, state shows the real error and the algo stays stopped.
     """
     state = get_state()
-    stop_algo()  # full teardown so no stale session can poison the new one
+    if state.algo_runner is not None:
+        if state.algo_runner.is_running():
+            return
+        stop_algo()
+        if state.algo_runner is not None:
+            return
 
     runner = LiveTradingRunner(
         db_path=db_path,
@@ -160,6 +187,7 @@ def start_algo(
         state.algo_running = False
         state.ibkr_connected = False
         message = format_gateway_error(exc)
+        get_journal().read_failed(message)
         state.ibkr_last_error = message
         state.algo_last_error = message
         logger.error("Start Algo failed: %s", message)
@@ -168,6 +196,7 @@ def start_algo(
     state.algo_runner = runner
     state.algo_running = True
     state.ibkr_connected = True
+    state.refresh_error = None
     state.ibkr_last_error = None
     state.algo_last_error = None
     state.algo_last_result = None
@@ -190,92 +219,51 @@ def _refresh_trade_outcomes(adapter) -> None:
             since = since.replace(tzinfo=timezone.utc)
         journal.settle(adapter.executions_since(since))
     except Exception as exc:  # noqa: BLE001 - the account read still stands
-        logger.warning("Could not update open brackets: %s", exc)
+        journal.alert("IBKR", f"Execution read failed · {exc}")
 
 
+@_single_gateway
 def refresh_snapshot() -> bool:
-    """Read a fresh account snapshot without starting the algo.
-
-    Opens the fixed client-id-1 session for a few seconds, writes the
-    observation to the journal, and disconnects. Only allowed while the algo
-    is stopped, since there can be only one connection at a time.
-    """
-    from marketmind.broker import IBKRAdapter
-    from marketmind.broker.ib_adapter import format_gateway_error
-
-    state = get_state()
-    if state.algo_running:
-        state.refresh_error = (
-            "Stop the algo first — only one IBKR connection (client id 1) "
-            "is allowed. Then click Read account."
-        )
-        return False
-
-    adapter = IBKRAdapter()
-    try:
-        adapter.connect()
-        snapshot = adapter.get_account_snapshot()
-        journal = get_journal()
-        journal.ensure_baseline(snapshot)
-        journal.record(snapshot)
-        _refresh_trade_outcomes(adapter)
-        state.live_snapshot = snapshot
-        state.snapshot_at = datetime.now(timezone.utc).isoformat()
-        state.ibkr_account = snapshot.account_id
-        state.refresh_error = None
-        # A successful read clears stale Start Algo / cycle errors so the
-        # Trading tab does not keep showing a prior Gateway failure.
-        state.ibkr_last_error = None
-        state.algo_last_error = None
-        state.ibkr_connected = False  # session closed in finally
-        return True
-    except Exception as exc:  # noqa: BLE001
-        state.refresh_error = format_gateway_error(exc)
-        logger.error("Snapshot refresh failed: %s", state.refresh_error)
-        return False
-    finally:
-        adapter.disconnect()
+    return _manual_read(sync=False)
 
 
+@_single_gateway
 def sync_data(symbols: Optional[list[str]] = None) -> bool:
-    """One short-lived session: refresh account + contract/bars/quotes.
+    return _manual_read(sync=True, symbols=symbols)
 
-    Data ingestion needs the same single client-id-1 session as trading, so
-    it is refused while the algo is running (and vice versa). The call refreshes
-    the journal too, which makes this the natural "daily check-in" action.
-    """
+
+def _manual_read(*, sync: bool, symbols=None) -> bool:
     from marketmind.broker import IBKRAdapter
     from marketmind.broker.ib_adapter import format_gateway_error
 
     state = get_state()
-    if state.algo_running:
-        state.sync_error = (
-            "Stop the algo first — only one IBKR connection (client id 1) "
-            "is allowed."
-        )
+    error_key = "sync_error" if sync else "refresh_error"
+    if state.algo_runner is not None or state.algo_running:
+        setattr(state, error_key, "The runner owns the single Gateway session.")
         return False
 
+    journal = get_journal()
     adapter = IBKRAdapter()
     try:
         adapter.connect()
-        snapshot = adapter.get_account_snapshot()
-        journal = get_journal()
-        journal.ensure_baseline(snapshot)
-        journal.record(snapshot)
+        if sync:
+            market = get_market()
+            specs, _ = load_live_specs()
+            market.universe.ensure_from_specs(specs)
+            adapter.listings.load_mappings(market.universe.listing_rows())
+            adapter.listings.load_specs(specs)
+            state.last_sync = market.sync(adapter, symbols=symbols)
+            state.sync_error = None
+        view = observe(adapter, journal)
         _refresh_trade_outcomes(adapter)
-        result = get_market().sync(adapter, symbols=symbols)
-        state.last_sync = result
-        state.sync_error = None
-        state.live_snapshot = snapshot
-        state.snapshot_at = datetime.now(timezone.utc).isoformat()
-        state.ibkr_account = snapshot.account_id
-        state.refresh_error = None
-        state.ibkr_last_error = None
-        state.algo_last_error = None
+        state.ibkr_account = view.snapshot.account_id
+        state.refresh_error = state.ibkr_last_error = state.algo_last_error = None
         return True
-    except Exception as exc:  # noqa: BLE001
-        state.sync_error = format_gateway_error(exc)
-        logger.error("Data sync failed: %s", state.sync_error)
+    except Exception as exc:
+        reason = format_gateway_error(exc)
+        journal.read_failed(reason)
+        setattr(state, error_key, reason)
+        logger.error("Account refresh failed: %s", reason)
         return False
     finally:
         adapter.disconnect()

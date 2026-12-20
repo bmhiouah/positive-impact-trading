@@ -11,6 +11,8 @@ Change a constant here if the lab itself ever changes.
 
 from __future__ import annotations
 
+import os
+
 # --- The single IB Gateway paper session -----------------------------------
 IBKR_HOST = "127.0.0.1"
 IBKR_PORT = 4002          # Gateway paper port. Always.
@@ -18,10 +20,11 @@ IBKR_CLIENT_ID = 1        # One connection at a time. Always.
 MARKET_DATA_TYPE = 3      # 3 = delayed data (paper accounts have no live feed)
 
 # --- Lab behaviour ----------------------------------------------------------
-DB_PATH = "data/marketmind.db"
+AUDIT_MODE = os.environ.get("PIT_OFFLINE_AUDIT") == "1"
+DB_PATH = os.environ["PIT_AUDIT_DB"] if AUDIT_MODE else "data/marketmind.db"
 POLL_INTERVAL = 60.0      # seconds between connection checks and fill reads
 
-# The one live rule. Buy when the stock's own return from 12 months ago to
+# The default signal. Buy when the stock's own return from 12 months ago to
 # 1 month ago is positive. The stop is two 20-day average ranges under the
 # highest close since entry (and may trail up). Every buy also carries a
 # take-profit sell limit; when the rule has no target, DEFAULT_TAKE_PROFIT_PCT
@@ -56,3 +59,28 @@ BACKTEST_SESSIONS = 126   # ~6 months of daily bars for fee-aware study path
 DATA_STALE_HOURS = 36      # coverage older than this is "partial", not "ready"
 DATA_SYNC_COOLDOWN = 3600  # seconds between automatic refreshes by the runner
 GAP_FILL_BUFFER_DAYS = 5   # calendar days beyond last_bar → today for IB history
+
+
+def previous_cockpit_active() -> bool:
+    """Keep the paper socket reserved while a previous release is still alive.
+
+    The Desktop handover supplies the PID. A network disconnect alone does
+    not release the lock because the old runner can try to reconnect.
+    """
+    value = os.environ.get("PIT_PREVIOUS_COCKPIT_PID")
+    if not value:
+        return False
+    try:
+        pid = int(value)
+        if pid <= 0:
+            return True
+        os.kill(pid, 0)  # existence test, sends no signal
+    except ProcessLookupError:
+        return False
+    except (OSError, ValueError, OverflowError):
+        return True
+    return True
+
+
+def gateway_blocked() -> bool:
+    return AUDIT_MODE or previous_cockpit_active()

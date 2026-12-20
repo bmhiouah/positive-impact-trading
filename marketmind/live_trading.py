@@ -1,26 +1,8 @@
-"""Live paper-trading runner for the one momentum book.
+"""One paper Gateway session, file-driven signals and individual approvals.
 
-Lifecycle (this is what the cockpit's "Start Algo" button triggers):
-
-    1. connect to the one IB Gateway paper session  <- mandatory, fails loudly
-    2. read the account snapshot via the API         <- capital comes from HERE
-    3. record the original paper money once          <- the journal baseline
-    4. gap-fill daily bars for the investable universe
-    5. once per session: propose ranked entries with TP+SL (do NOT auto-submit)
-    6. cockpit Approve/Discard review gate → only then paper brackets
-    7. exits / trailing stops stay automated
-
-    The runner is fully synchronous and thread-based. Streamlit executes scripts
-on a thread with no persistent asyncio loop, so scheduling the bot as an
-``asyncio`` task there meant the loop stopped as soon as the script rerun
-finished. The IB adapter owns its own event loop internally; the runner simply
-calls its thread-safe synchronous methods from a dedicated background thread.
-
-The thread checks the connection and reads fills on every poll. Propositions
-and automated exits run once per New York session on the last completed daily
-bar. A validated long entry is a market buy plus GTC take-profit and stop
-sells (never an entry without both). Stopping the algo leaves those brackets
-resting at IBKR.
+The background thread owns the adapter. A separate operation lock serializes
+cycles and human approvals. SQLite also arbitrates simultaneous reservations
+across journal instances. Stop and target orders remain at IBKR on shutdown.
 """
 
 from __future__ import annotations
@@ -31,6 +13,7 @@ from marketmind import ib_compat  # noqa: F401
 import logging
 import threading
 import time
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -46,8 +29,9 @@ from marketmind.compliance import (
 )
 from marketmind.compliance.rules import WHITELISTED_ETFS, WHITELISTED_METALS
 from marketmind.data import DataStore
-from marketmind.journal import PaperJournal
-from marketmind.live_specs import load_live_specs, rule_and_exits, trading_symbols
+from marketmind.journal import PaperJournal, bracket_levels
+from marketmind.live_specs import authorized, latest_bar, load_live_specs, selected_spec
+from marketmind.portfolio import Portfolio, fresh, observe
 from marketmind.market_data import MarketDataService
 from marketmind.stock_specs.loader import StockSpec
 from marketmind.universe import Universe
@@ -57,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 
 class LiveTradingRunner:
-    """Runs the 12-month momentum book and keeps its stops trailed."""
+    """Propose only explicitly selected rules and maintain existing brackets."""
 
     def __init__(
         self,
@@ -67,13 +51,12 @@ class LiveTradingRunner:
     ) -> None:
         self._db_path = str(db_path)
         self._poll_interval = max(1.0, float(poll_interval))
-        # Brackets are the risk management. Cancelling them on stop would leave
-        # open positions unprotected, so this defaults to False.
-        self._cancel_orders_on_stop = cancel_orders_on_stop
-        self._portfolio_value = 0.0   # set from the API on start()
+        if cancel_orders_on_stop:
+            raise ValueError("Stopping the runner must preserve broker protections")
 
         self._adapter = IBKRAdapter(
             engine=ImpactExecutionEngine(auto_submit=False),
+            claim_entry=self._claim_entry,
         )
         self._store = DataStore(self._db_path)
         self._journal = PaperJournal(self._store)
@@ -84,14 +67,13 @@ class LiveTradingRunner:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
+        self._operations = threading.RLock()
         self._last_result: Optional[Dict[str, Any]] = None
         self._last_error: Optional[str] = None
         self._cycle_count = 0
         self._last_cycle_at: Optional[str] = None
         self._last_data_sync = 0.0
-        self._last_decision_day: Optional[str] = None
         self._last_sync_day: Optional[str] = None
-        self._live_rule = contest.INCUMBENT
         self._specs: List[StockSpec] = []
         self._specs_by_ticker: Dict[str, StockSpec] = {}
 
@@ -106,7 +88,7 @@ class LiveTradingRunner:
 
         try:
             info = self._adapter.connect()
-            snapshot = self._adapter.get_account_snapshot()
+            snapshot = observe(self._adapter, self._journal).snapshot
         except Exception as exc:  # noqa: BLE001
             self._adapter.disconnect()
             raise RuntimeError(
@@ -118,14 +100,12 @@ class LiveTradingRunner:
             ) from exc
 
         # Capital is READ FROM THE API — never a parameter.
-        self._portfolio_value = float(snapshot.net_liquidation)
         baseline = self._journal.ensure_baseline(snapshot)
-        self._journal.record(snapshot)
         # File-driven universe + currency-aware IB listings before the first sync.
         trade_symbols = self._reload_specs()
         logger.info(
             "Trading universe from %s: %s",
-            "stocks/" if self._specs else "instruments",
+            "stocks/",
             ", ".join(trade_symbols) or "(empty)",
         )
 
@@ -164,7 +144,8 @@ class LiveTradingRunner:
                     break
                 continue
             try:
-                result = self._run_trading_cycle()
+                with self._operations:
+                    result = self._run_trading_cycle()
                 with self._lock:
                     self._last_result = result
                     self._last_error = None
@@ -197,7 +178,8 @@ class LiveTradingRunner:
                 attempt, len(delays),
             )
             try:
-                self._adapter.reconnect()
+                with self._operations:
+                    self._adapter.reconnect()
                 with self._lock:
                     self._last_error = None
                 logger.info("IBKR reconnect succeeded on attempt %s", attempt)
@@ -219,17 +201,11 @@ class LiveTradingRunner:
         self._stop_event.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
-            thread.join(timeout=10.0)
+            thread.join()
         self._thread = None
         try:
-            if self._cancel_orders_on_stop and self._adapter.is_connected:
-                cancelled = self._adapter.cancel_all_orders()
-                if cancelled:
-                    logger.info("Cancelled %s open order(s) on stop", cancelled)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not cancel open orders: %s", exc)
-        try:
-            self._adapter.disconnect()
+            with self._operations:
+                self._adapter.disconnect()
         except Exception as exc:  # noqa: BLE001
             logger.debug("Disconnect note: %s", exc)
         logger.info("LiveTradingRunner stopped")
@@ -281,27 +257,10 @@ class LiveTradingRunner:
     # Core trading cycle (all calls are synchronous and thread-safe)
     # ------------------------------------------------------------------
 
-    def _active_symbols(self) -> set[str]:
-        """Symbols that already have a position or a resting bracket."""
-        active: set[str] = set()
-        try:
-            for position in self._adapter.get_positions():
-                if position["position"] > 0:
-                    active.add(position["symbol"])
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not read positions: %s", exc)
-        try:
-            for order in self._adapter.get_open_orders():
-                active.add(order["symbol"])
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not read open orders: %s", exc)
-        return active
-
     def _reload_specs(self) -> List[str]:
         """Load ``stocks/``, stamp listings, ensure instruments rows exist.
 
-        Returns the investable symbols (enabled specs when the folder has any;
-        otherwise the active instruments table as a cold fallback).
+        A missing, disabled or faulty spec cannot authorize any new entry.
         """
         specs, by_ticker = load_live_specs()
         self._specs = list(specs)
@@ -313,13 +272,12 @@ class LiveTradingRunner:
         self._adapter.listings.load_mappings(self._universe.listing_rows())
         if specs:
             self._adapter.listings.load_specs(specs)
-        return trading_symbols(specs, self._universe.symbols())
+        return self._trade_symbols()
 
     def _trade_symbols(self) -> List[str]:
         """Investable universe — enabled ``stocks/*.json`` when present."""
-        if self._specs:
-            return [spec.ticker for spec in self._specs]
-        return self._universe.symbols()
+        active = set(self._universe.symbols())
+        return [s.ticker for s in self._specs if s.ticker in active]
 
     def _maybe_sync_data(self, force: bool = False) -> None:
         """Gap-fill bars for the investable universe on the open session.
@@ -330,6 +288,13 @@ class LiveTradingRunner:
         pass of a new session forces a refresh so decisions see new bars.
         """
         symbols = self._reload_specs()
+        view = self._journal.portfolio()
+        for position in (view.positions or []) if view and view.recent else []:
+            symbol = position["symbol"]
+            if symbol not in symbols and position.get("sec_type", "STK") == "STK":
+                symbols.append(symbol)
+        if not symbols:
+            return
         now = time.monotonic()
         coverage = self._market.coverage()
         short = any(
@@ -370,7 +335,7 @@ class LiveTradingRunner:
             if closed:
                 logger.info("Closed %s bracket(s) from IBKR fills", closed)
         except Exception as exc:  # noqa: BLE001 - a fill read must not stop the cycle
-            logger.warning("Could not update open brackets: %s", exc)
+            self._journal.alert("IBKR", f"Execution read failed · {exc}")
 
     def _intent(self, symbol: str, side: OrderSide, quantity: float, *,
                 stop_price: Optional[float] = None,
@@ -400,204 +365,70 @@ class LiveTradingRunner:
             target_price=target_price,
         )
 
-    def _positions(self) -> Dict[str, Dict[str, Any]]:
-        held: Dict[str, Dict[str, Any]] = {}
-        try:
-            for position in self._adapter.get_positions():
-                if position["position"] > 0:
-                    held[position["symbol"]] = position
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not read positions: %s", exc)
-        return held
+    def _flatten(self, symbol, quantity, stop_order_id, reason, target_order_id=None):
+        """A separate market sell can race a child. Never cancel cover to exit."""
+        self._journal.alert(symbol, f"Exit requested ({reason}) · review {quantity:g} shares "
+                                   "in Gateway. No sale or cancellation sent.")
+        return False
 
-    @staticmethod
-    def _ensure_target(price: float, target: Optional[float]) -> float:
-        """Take-profit price for a buy — rule target or default +pct."""
-        px = float(price)
-        if target is not None:
-            level = float(target)
-            if level > px:
-                return round(level, 2)
-        return round(px * (1.0 + float(config.DEFAULT_TAKE_PROFIT_PCT)), 2)
-
-    def _enter(self, signal: Dict[str, Any], snap, quantity: int) -> str:
-        """Send one buy with mandatory TP+SL sells.
-
-        Returns submitted, blocked, skipped or error. Never opens without both
-        exit legs.
-        """
-        symbol = signal["symbol"]
-        stop = float(signal["stop"])
-        target = self._ensure_target(float(signal["price"]), signal.get("target"))
-        if not (0 < stop < float(signal["price"])):
-            logger.error("Entry refused for %s — invalid stop %s vs %s",
-                         symbol, stop, signal["price"])
-            return "error"
-        intent = self._intent(symbol, OrderSide.BUY, quantity,
-                              stop_price=stop, target_price=target)
-        try:
-            result = self._adapter.submit_order(intent)
-        except Exception as exc:  # noqa: BLE001
-            self._journal.record_bracket(
-                symbol=symbol, side="BUY", quantity=quantity,
-                entry_order_id=None, entry_type="MKT",
-                entry_price=None, reference_price=float(signal["price"]),
-                take_profit_order_id=None, take_profit_price=target,
-                stop_loss_order_id=None, stop_loss_price=stop,
-                status="error", account_id=snap.account_id, note=str(exc),
-            )
-            logger.error("Entry failed for %s: %s", symbol, exc)
-            return "error"
-        if not result.get("approved"):
-            reason = result.get("rejection_reason") or "compliance blocked"
-            self._journal.record_bracket(
-                symbol=symbol, side="BUY", quantity=quantity,
-                entry_order_id=None, entry_type="MKT",
-                entry_price=None, reference_price=float(signal["price"]),
-                take_profit_order_id=None, take_profit_price=target,
-                stop_loss_order_id=None, stop_loss_price=stop,
-                status="blocked", account_id=snap.account_id, note=str(reason),
-            )
-            logger.info("Not sent for %s: %s", symbol, reason)
-            return "blocked"
-        if not result.get("submitted"):
-            return "skipped"
-        if (result.get("take_profit_order_id") is None
-                or result.get("stop_loss_order_id") is None):
-            logger.error(
-                "Entry for %s missing TP/SL ids — treating as error", symbol,
-            )
-            return "error"
-        self._journal.record_bracket(
-            symbol=symbol, side="BUY", quantity=quantity,
-            entry_order_id=result.get("order_id"),
-            entry_type=result.get("entry_type", "MKT"),
-            entry_price=result.get("entry_price"),
-            reference_price=result["reference_price"],
-            take_profit_order_id=result.get("take_profit_order_id"),
-            take_profit_price=result.get("take_profit_price"),
-            stop_loss_order_id=result["stop_loss_order_id"],
-            stop_loss_price=result["stop_loss_price"],
-            status=result.get("status", "Submitted"),
-            account_id=snap.account_id,
-            note=signal.get("rationale") or signal.get("strategy_name") or "",
-        )
-        logger.info(
-            "ENTRY SUBMITTED %s x%s TP %s SL %s (id=%s)",
-            symbol, quantity, result.get("take_profit_price"),
-            result["stop_loss_price"], result.get("order_id"),
-        )
-        return "submitted"
-
-    def _flatten(self, symbol: str, quantity: float, stop_order_id: Optional[int],
-                 reason: str, target_order_id: Optional[int] = None) -> bool:
-        """Cancel the resting stop (and target) and sell the shares we still hold."""
-        for order_id, label in ((stop_order_id, "stop"), (target_order_id, "target")):
-            if not order_id:
+    def _manage_open(self, session: date, view: Portfolio) -> int:
+        """A pause changes entries only. Match the original bracket before trailing."""
+        raised = 0
+        for position in view.positions or []:
+            symbol = position["symbol"]
+            legs = view.working_exits(position)
+            stop = legs.get("STP")
+            target = legs.get("LMT")
+            if symbol in view.unprotected() or stop.get("client_id") != config.IBKR_CLIENT_ID:
+                self._journal.alert(symbol, "Check GTC exits and remaining quantities at IBKR")
                 continue
-            try:
-                self._adapter.cancel_order(int(order_id))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Could not cancel the %s on %s: %s", label, symbol, exc)
-        held = self._positions().get(symbol)
-        shares = float(held["position"]) if held else 0.0
-        if shares <= 0:
-            logger.info("%s is already flat after the stop cancel", symbol)
-            return False
-        intent = self._intent(symbol, OrderSide.SELL, shares)
-        try:
-            result = self._adapter.submit_close(intent)
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Exit failed for %s: %s", symbol, exc)
-            return False
-        if not result.get("submitted"):
-            logger.info("Exit not sent for %s: %s", symbol,
-                        result.get("rejection_reason"))
-            return False
-        self._journal.attach_exit_order(symbol, int(result["order_id"]))
-        logger.info("EXIT SUBMITTED %s x%s (%s, id=%s)",
-                    symbol, shares, reason, result["order_id"])
-        return True
-
-    def _resting_sells(self) -> Optional[set[str]]:
-        """Symbols with a working sell. None when the book cannot be read."""
-        try:
-            orders = self._adapter.get_open_orders()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not read resting orders: %s", exc)
-            return None
-        # A resting stop is also a sell. Only a market sell means an exit is
-        # already working, so the trail and a second exit must wait.
-        return {
-            order["symbol"] for order in orders
-            if order.get("side") == "SELL" and order.get("order_type") == "MKT"
-        }
-
-    def _manage_open(self, session: date) -> Dict[str, int]:
-        """Trail stops and leave positions the completed bar no longer wants."""
-        raised = exited = 0
-        held = self._positions()
-        resting = self._resting_sells()
-        if resting is None:
-            return {"raised": raised, "exited": exited}
-        for row in self._journal.open_trades():
-            symbol = row["symbol"]
-            if symbol not in held:
+            matches = [o for o in self._journal.open_trades()
+                       if o["symbol"] == symbol and o["remaining"] == position["position"]
+                       and o["account_id"] == view.snapshot.account_id
+                       and o["order_ref"] and o["order_ref"] == stop.get("reference") == target.get("reference")
+                       and o["stop_loss_order_id"] == stop["order_id"]
+                       and o["take_profit_order_id"] == target["order_id"]]
+            if len(matches) != 1:
+                self._journal.alert(symbol, "Position and original bracket need reconciliation")
                 continue
-            if symbol in resting:
+            row = matches[0]
+            if row["stop_loss_price"] != stop["stop_price"]:
+                # A request to modify the stop is not an acknowledgement.
+                self._journal.set_stop(symbol, stop["stop_price"], bracket_id=row["id"])
+            spec = selected_spec(row["parameters"]) if row["parameters"] else None
+            if not spec or spec.currency != position["currency"]:
+                self._journal.alert(symbol, "Original strategy or listing unknown · check existing exits")
                 continue
             book = contest.load_book(self._store, symbol)
-            if book is None:
+            i = momentum.completed_index(book["dates"], session) if book else -1
+            if i < 0 or not latest_bar(momentum.as_date(book["dates"][i]), session):
+                self._journal.alert(symbol, "No recent completed bar for stop review")
                 continue
-            entry_day = momentum.as_date(row["timestamp_utc"]) or session
-            rule, fixed_sl, fixed_tp = rule_and_exits(
-                symbol, self._specs_by_ticker, self._live_rule,
-            )
             action = contest.manage(
-                book, rule, entry_day,
-                float(row["stop_loss_price"] or 0.0), session,
-                fixed_stop_pct=fixed_sl,
-                fixed_take_profit_pct=fixed_tp,
-            )
+                book, contest.rule_from_spec(spec), momentum.as_date(row["timestamp_utc"]),
+                float(stop["stop_price"]), session, fixed_stop_pct=spec.fixed_stop_pct,
+                fixed_take_profit_pct=spec.fixed_take_profit_pct)
             if action.kind == "exit":
-                if self._flatten(symbol, float(row["quantity"]),
-                                 row["stop_loss_order_id"], action.reason,
-                                 row.get("take_profit_order_id")):
-                    exited += 1
-            elif action.kind == "raise" and row["stop_loss_order_id"]:
+                self._flatten(symbol, row["remaining"], stop["order_id"], action.reason,
+                              target["order_id"])
+            elif action.kind == "raise" and action.stop < target["limit_price"]:
                 try:
-                    moved = self._adapter.modify_stop(
-                        int(row["stop_loss_order_id"]), action.stop,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Could not raise the stop on %s: %s", symbol, exc)
-                    continue
-                if moved:
-                    self._journal.set_stop(symbol, action.stop)
-                    raised += 1
-                    logger.info("Stop on %s raised to %.2f", symbol, action.stop)
-        return {"raised": raised, "exited": exited}
-
-    def _refresh_rule(self, symbols: List[str]) -> contest.Rule:
-        """Re-score the contest when the bars changed. Never blocks a cycle."""
-        try:
-            report = contest.ensure(self._store, symbols)
-            self._live_rule = report.holder
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Contest skipped: %s", exc)
-            self._live_rule = contest.live_rule(self._store)
-        return self._live_rule
+                    if self._adapter.modify_stop(stop["order_id"], action.stop):
+                        raised += 1
+                    else:
+                        self._journal.alert(symbol, "Stop change unconfirmed · verify at IBKR")
+                except Exception as exc:
+                    self._journal.alert(symbol, f"Verify stop modification · {exc}")
+        return raised
 
     def _entry_score(self, book: dict, rule: contest.Rule, index: int,
                      price: float, stop: float) -> float:
         """Rank key: prefer stronger formation return, then wider stop risk."""
         close = book["close"]
-        formation = {"m12": 252, "m6": 126, "m3": 63}.get(rule.entry)
         strength = 0.0
-        if formation is not None:
-            reading = momentum.return_12_1(
-                close, index, formation=formation, skip=config.MOMENTUM_SKIP,
-            )
+        if window := rule.momentum_window:
+            formation, skip = window
+            reading = momentum.return_12_1(close, index, formation=formation, skip=skip)
             if reading is not None:
                 strength = float(reading)
         risk_frac = (price - stop) / price if price > 0 else 0.0
@@ -609,316 +440,210 @@ class LiveTradingRunner:
             symbol, OrderSide.BUY, quantity,
             stop_price=float(stop), target_price=target,
         )
+        if intent.asset_class == AssetClass.SPOT_METAL:
+            return False, "Only long stock listings and eligible ETFs"
+        if intent.asset_class == AssetClass.EQUITY and not (intent.sector or "").strip():
+            return False, "Missing sector"
+        # The engine also screens the final intent. Read the file again here
+        # to catch newly excluded sectors or a removed whitelist membership.
+        from marketmind.ethics.filter import load_ethics_filter
+        policy = load_ethics_filter()
+        if intent.is_impact_etf and not policy.is_whitelisted_etf(symbol):
+            return False, "ETF authorization changed"
+        if intent.asset_class == AssetClass.EQUITY:
+            if policy.is_excluded_sector(intent.sector):
+                return False, "Excluded sector"
+            if not policy.is_debt_ratio_compliant(intent.debt_to_market_cap):
+                return False, "Missing or excessive debt ratio"
         verdict = validate_order_intent(intent)
         if verdict.approved:
             return True, ""
         return False, "; ".join(verdict.blocked_reasons) or "compliance blocked"
 
-    def _decide(self, snap, session: date) -> Dict[str, Any]:
-        """Exits first, then size/rank trade propositions (no auto-submit)."""
+    def _candidate(self, symbol, session, view):
+        decision = self._journal.decision(symbol)
+        spec = authorized(self._specs_by_ticker[symbol], decision)
+        if not spec:
+            return None, "Strategy needs human activation"
+        if not view.recent or view.issues():
+            return None, "Account incomplete or stale"
+        if view.unprotected():
+            return None, "Check outstanding protections before buying"
+        if any(row["symbol"] == symbol for row in (
+                *view.positions, *view.orders, *self._journal.open_trades())):
+            return None, "Position or order to reconcile"
+        book = contest.load_book(self._store, symbol)
+        rule = contest.rule_from_spec(spec)
+        reading = contest.read_symbol(
+            book, rule, session, fixed_stop_pct=spec.fixed_stop_pct,
+            fixed_take_profit_pct=spec.fixed_take_profit_pct) if book else None
+        if not reading or not latest_bar(reading.day, session):
+            return None, "Missing previous weekday bar or insufficient history"
+        prior = self._journal.last_closed(symbol) or {}
+        closed_day = momentum.as_date(prior.get("closed_at_utc"))
+        exit_i = momentum.index_of_day(book["dates"], closed_day) if closed_day else None
+        if not reading.buy or not contest.allow_entry(
+                book, rule, reading.index, prior.get("outcome"), exit_i,
+                cold_start=not self._journal.has_submitted_entry(symbol)):
+            return None, "No new buy signal"
+        price = round(reading.price, 2)
+        if not view.snapshot.rate(spec.currency):
+            return None, "Missing fresh FX rate"
+        quantity = view.size(spec.currency, price, reading.stop)
+        if quantity < 1 or not 0 < reading.stop < price < reading.target:
+            return None, "Cash, working buy, price or risk limit"
+        ok, note = self._compliance_preview(symbol, quantity, stop=reading.stop,
+                                             target=reading.target)
+        if not ok:
+            return None, note
+        return {
+            "session_date": session.isoformat(), "symbol": symbol, "quantity": quantity,
+            "entry_ref": price, "stop_price": reading.stop, "target_price": reading.target,
+            "rationale": reading.rationale, "strategy_key": rule.entry,
+            "decision_id": decision["id"], "currency": spec.currency,
+            "score": self._entry_score(book, rule, reading.index, price, reading.stop),
+            "compliance_ok": True, "account_id": view.snapshot.account_id,
+        }, ""
+
+    def _decide(self, view: Portfolio, session: date):
         symbols = self._reload_specs()
-        coverage = self._market.coverage()
-        ready = any(
-            int(row.get("bars") or 0) >= config.MIN_BARS_FOR_SIGNALS
-            for row in coverage
-            if row.get("symbol") in symbols
-        )
-        if not ready:
-            return {"signals": 0, "entries": 0, "proposed": 0, "approved": 0,
-                    "submitted": 0, "blocked": 0, "skipped": 0,
-                    "raised": 0, "exited": 0,
-                    "universe": len(symbols), "strategies_ready": 0,
-                    "decided": False, "waiting": "history"}
-
-        # Contest still picks a default holder; per-stock files override exits
-        # and entry family when present (see rule_and_exits).
-        self._refresh_rule(symbols)
-        managed = self._manage_open(session)
-        active = self._active_symbols()
-        # Drop stale pending props from earlier sessions before proposing anew.
-        self._journal.expire_pending_propositions(
-            before_session=session.isoformat(),
-        )
-        skipped = signals = 0
-        candidates: List[Dict[str, Any]] = []
+        self._journal.expire_pending_propositions(before_session=session.isoformat())
+        raised = self._manage_open(session, view) if view.recent else 0
+        candidates, waiting = [], {}
         for symbol in symbols:
-            book = contest.load_book(self._store, symbol)
-            if book is None:
-                continue
-            rule, fixed_sl, fixed_tp = rule_and_exits(
-                symbol, self._specs_by_ticker, self._live_rule,
-            )
-            reading = contest.read_symbol(
-                book, rule, session,
-                fixed_stop_pct=fixed_sl,
-                fixed_take_profit_pct=fixed_tp,
-            )
-            if reading is None or not reading.buy:
-                continue
-            if symbol in active:
-                skipped += 1
-                continue
-            # Already waiting on human validation for this name today.
-            if any(
-                p["symbol"] == symbol and p["session_date"] == session.isoformat()
-                for p in self._journal.pending_propositions()
-            ):
-                skipped += 1
-                continue
-            prior = self._journal.last_closed(symbol)
-            exit_index = None
-            outcome = None
-            if prior and prior.get("closed_at_utc"):
-                outcome = prior["outcome"]
-                closed_day = momentum.as_date(prior["closed_at_utc"])
-                if closed_day is not None:
-                    exit_index = momentum.index_of_day(book["dates"], closed_day)
-            # Rising-edge / stop cooldown — cold-start lets a never-traded name
-            # take its first proposition while an already-on regime is true.
-            if not contest.allow_entry(
-                book, rule, reading.index, outcome, exit_index,
-                cold_start=not self._journal.has_submitted_entry(symbol),
-            ):
-                skipped += 1
-                continue
-            signals += 1
-            quantity = momentum.share_quantity(
-                self._portfolio_value, reading.price, reading.stop,
-                cash=float(snap.total_cash_value or 0.0),
-            )
-            if quantity < 1:
-                skipped += 1
-                logger.info("Skipping %s — the stop risks more than the budget "
-                            "on a single share", symbol)
-                continue
-            target = self._ensure_target(reading.price, reading.target)
-            ok, note = self._compliance_preview(
-                symbol, quantity, stop=reading.stop, target=target,
-            )
-            score = self._entry_score(
-                book, rule, reading.index, reading.price, reading.stop,
-            )
-            strategy_key = rule.entry
-            rationale = reading.rationale
-            if not ok and note:
-                rationale = f"{rationale} · ethics: {note}"
-            candidates.append({
-                "session_date": session.isoformat(),
-                "symbol": symbol,
-                "quantity": quantity,
-                "entry_ref": float(reading.price),
-                "stop_price": float(reading.stop),
-                "target_price": target,
-                "rationale": rationale,
-                "strategy_key": strategy_key,
-                "score": score,
-                "compliance_ok": ok,
-                "compliance_note": note or None,
-                "account_id": snap.account_id,
-            })
-
-        candidates.sort(key=lambda row: (-float(row["score"]), row["symbol"]))
+            idea, reason = self._candidate(symbol, session, view)
+            if idea:
+                candidates.append(idea)
+            else:
+                waiting[symbol] = reason
+        candidates.sort(key=lambda row: (-row["score"], row["symbol"]))
         for rank, row in enumerate(candidates, start=1):
             row["rank"] = rank
         ids = self._journal.record_propositions(candidates)
-        if ids:
-            logger.info(
-                "Proposed %s trade(s) for validation: %s",
-                len(ids),
-                ", ".join(f"{c['symbol']}#{c['rank']}" for c in candidates),
-            )
+        return {"proposed": len(ids), "submitted": 0, "raised": raised, "decided": True,
+                "signals": len(candidates), "checks": waiting,
+                "waiting": "validation" if self.pending_propositions() else None}
 
-        self._last_decision_day = session.isoformat()
-        return {
-            "signals": signals,
-            "entries": 0,
-            "proposed": len(ids),
-            "approved": 0,
-            "submitted": 0,
-            "blocked": sum(1 for c in candidates if not c["compliance_ok"]),
-            "skipped": skipped,
-            "raised": managed["raised"],
-            "exited": managed["exited"],
-            "universe": len(symbols),
-            "strategies_ready": 1,
-            "decided": True,
-            "waiting": "validation" if ids else None,
-        }
-
-    def pending_propositions(self) -> List[Dict[str, Any]]:
+    def pending_propositions(self):
         return self._journal.pending_propositions()
 
-    def discard_proposition(self, proposition_id: int,
-                            note: str = "discarded in cockpit") -> Dict[str, Any]:
-        """Mark a pending suggestion discarded — never touches IBKR.
-
-        Safe while the algo is stopped: discarding is journal-only.
-        """
+    def discard_proposition(self, proposition_id, note="Discarded in cockpit"):
+        if not self._journal.discard_proposition(proposition_id, note):
+            return {"ok": False, "error": "Already resolved or reserved"}
         prop = self._journal.get_proposition(proposition_id)
-        if prop is None:
-            return {"ok": False, "error": "not found"}
-        if str(prop.get("status") or "").lower() != "pending":
-            return {"ok": False, "error": f"status is {prop.get('status')}"}
-        self._journal.set_proposition_status(
-            proposition_id, "discarded", note=note,
-        )
-        logger.info("Proposition %s %s discarded", proposition_id, prop["symbol"])
-        return {"ok": True, "symbol": prop["symbol"], "status": "discarded"}
+        return {"ok": True, "status": "discarded", "symbol": prop["symbol"]}
 
-    # Back-compat alias used by older tests / call sites.
-    def reject_proposition(self, proposition_id: int,
-                           note: str = "discarded in cockpit") -> Dict[str, Any]:
-        """Alias for :meth:`discard_proposition`."""
-        return self.discard_proposition(proposition_id, note=note)
+    reject_proposition = discard_proposition
+
+    def _preflight(self, prop):
+        bracket_levels(prop)
+        session = momentum.session_day()
+        symbol = prop["symbol"]
+        if session.isoformat() != prop["session_date"] or session.weekday() >= 5:
+            raise ValueError("Expired New York session")
+        if prop["compliance_ok"] != 1 or symbol not in self._reload_specs():
+            raise ValueError("Ticker paused or ineligible")
+        view = observe(self._adapter, self._journal)
+        if self._adapter.account != prop["account_id"]:
+            raise ValueError("Account changed")
+        check, reason = self._candidate(symbol, session, view)
+        if not check:
+            raise ValueError(reason)
+        for key in ("account_id", "decision_id", "currency", "entry_ref", "stop_price",
+                    "target_price", "strategy_key"):
+            if check[key] != prop[key]:
+                raise ValueError(f"Proposal changed · {key}")
+        if not 0 < prop["quantity"] <= check["quantity"] or not prop["quantity"].is_integer():
+            raise ValueError("Order exceeds current cash or risk limits")
+        quote = self._adapter.request_market_data(symbol)
+        if (not fresh(quote.get("timestamp_utc"), 30)
+                or quote.get("currency") != prop["currency"] or quote.get("symbol") != symbol
+                or not prop["stop_price"] < (quote.get("ask") or 0) <= prop["entry_ref"]
+                or not view.recent or momentum.session_day() != session):
+            raise ValueError("No recent ask within the approved price range")
+        return self._intent(symbol, OrderSide.BUY, prop["quantity"],
+                            stop_price=prop["stop_price"], target_price=prop["target_price"])
+
+    def _claim_entry(self, intent, account, currency):
+        """Recheck revocable permissions after contract and quote requests."""
+        if config.gateway_blocked() or not self.is_running() or self._stop_event.is_set():
+            return False
+        decision = self._journal.decision(intent.symbol)
+        spec = load_live_specs()[1].get(intent.symbol)
+        if not spec or not authorized(spec, decision) or spec.currency != currency:
+            return False
+        ok, _ = self._compliance_preview(intent.symbol, intent.quantity,
+                                         stop=intent.stop_price, target=intent.target_price)
+        return ok and self._journal.claim_dispatch(
+            intent, account, currency, momentum.session_day(), decision["id"])
 
     def approve_proposition(self, proposition_id: int) -> Dict[str, Any]:
-        """Human review gate: re-check ethics, then submit full TP+SL bracket.
+        """One click, one committed reservation. No retries after broker dispatch."""
+        with self._operations:
+            prop = self._journal.get_proposition(proposition_id)
+            if not prop or prop["status"] != "pending":
+                return {"ok": False, "error": "Already resolved or reserved"}
+            if config.gateway_blocked() or not self.is_running() or not self._adapter.is_connected:
+                return {"ok": False, "error": "Paper runner disconnected"}
+            try:
+                intent = self._preflight(prop)
+            except Exception as exc:
+                self._journal.set_proposition_status(proposition_id, "blocked", note=str(exc))
+                return {"ok": False, "status": "blocked", "error": str(exc)}
+            if not self.is_running() or not self._journal.reserve(proposition_id):
+                return {"ok": False, "error": "Authorization changed or prior send unresolved"}
+            prop = self._journal.get_proposition(proposition_id)
+            try:
+                intent = replace(intent, limit_price=prop["entry_ref"], order_ref=prop["order_ref"])
+                result = self._adapter.submit_order(intent)
+                if result.get("approved") is False and result.get("submitted") is False:
+                    reason = result.get("rejection_reason") or "Impact gate blocked"
+                    self._journal.set_proposition_status(proposition_id, "blocked",
+                                                         note=reason, expected="sending")
+                    return {"ok": False, "status": "blocked", "error": reason}
+                identifiers = {result.get(key) for key in
+                               ("order_id", "take_profit_order_id", "stop_loss_order_id")}
+                if (not result.get("submitted") or len(identifiers) != 3 or not all(identifiers)
+                        or result.get("status") not in {"Submitted", "PreSubmitted", "Filled"}
+                        or result.get("take_profit_price") != prop["target_price"]
+                        or result.get("stop_loss_price") != prop["stop_price"]):
+                    raise RuntimeError("Incomplete bracket acknowledgement")
+                self._journal.record_bracket(
+                    symbol=prop["symbol"], side="BUY", quantity=prop["quantity"],
+                    entry_order_id=result["order_id"], entry_type="LMT", entry_price=None,
+                    reference_price=prop["entry_ref"], take_profit_order_id=result["take_profit_order_id"],
+                    take_profit_price=prop["target_price"], stop_loss_order_id=result["stop_loss_order_id"],
+                    stop_loss_price=prop["stop_price"], status=result["status"],
+                    account_id=prop["account_id"], note=prop["rationale"],
+                    currency=prop["currency"], proposition_id=proposition_id)
+                self._journal.set_proposition_status(proposition_id, "submitted",
+                                                     note="Individual approval", expected="sending")
+            except Exception as exc:
+                self._journal.set_proposition_status(proposition_id, "uncertain",
+                                                     note=str(exc), expected="sending")
+                return {"ok": False, "status": "uncertain", "error": f"Reconcile at IBKR · {exc}"}
+            # A failed follow-up read must never change the committed receipt.
+            try:
+                observe(self._adapter, self._journal)
+            except Exception as exc:
+                logger.warning("Account refresh after acknowledgement failed: %s", exc)
+            return {"ok": True, "status": "submitted", "symbol": prop["symbol"]}
 
-        Nothing reaches IBKR unless this path succeeds. Refuses when TP or SL
-        is missing/invalid so every approved entry is a complete bracket.
-        """
-        prop = self._journal.get_proposition(proposition_id)
-        if prop is None:
-            return {"ok": False, "error": "not found"}
-        if str(prop.get("status") or "").lower() != "pending":
-            return {"ok": False, "error": f"status is {prop.get('status')}"}
-        if not self.is_running() or not self._adapter.is_connected:
-            return {"ok": False, "error": "algo not connected"}
-
-        symbol = prop["symbol"]
-        quantity = int(prop["quantity"])
-        price = float(prop["entry_ref"])
-        stop = float(prop["stop_price"])
-        raw_target = prop.get("target_price")
-        if raw_target is None or float(raw_target) <= 0:
-            return {
-                "ok": False,
-                "symbol": symbol,
-                "status": "error",
-                "error": "suggestion missing take-profit — cannot approve",
-            }
-        if not (0 < stop < price):
-            return {
-                "ok": False,
-                "symbol": symbol,
-                "status": "error",
-                "error": f"invalid stop {stop} vs entry {price}",
-            }
-        target = self._ensure_target(price, raw_target)
-        if not (target > price):
-            return {
-                "ok": False,
-                "symbol": symbol,
-                "status": "error",
-                "error": f"invalid take-profit {target} vs entry {price}",
-            }
-        signal = {
-            "symbol": symbol,
-            "stop": stop,
-            "price": price,
-            "target": target,
-            "rationale": prop.get("rationale") or prop.get("strategy_key"),
-            "strategy_name": prop.get("strategy_key"),
-        }
-        # Re-run ethics at submit time (debt may have been filled since propose).
-        ok, note = self._compliance_preview(
-            symbol, quantity, stop=stop, target=target,
-        )
-        if not ok:
-            self._journal.set_proposition_status(
-                proposition_id, "blocked", note=note,
-            )
-            self._journal.record_bracket(
-                symbol=symbol, side="BUY", quantity=quantity,
-                entry_order_id=None, entry_type="MKT",
-                entry_price=None, reference_price=price,
-                take_profit_order_id=None, take_profit_price=target,
-                stop_loss_order_id=None, stop_loss_price=stop,
-                status="blocked", account_id=prop.get("account_id"),
-                note=note,
-            )
-            return {"ok": False, "symbol": symbol, "status": "blocked",
-                    "error": note}
-
-        try:
-            snap = self._adapter.get_account_snapshot()
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"account snapshot failed: {exc}"}
-
-        outcome = self._enter(signal, snap, quantity)
-        if outcome == "submitted":
-            self._journal.set_proposition_status(
-                proposition_id, "submitted", note="approved in cockpit",
-            )
-            with self._lock:
-                if self._last_result is not None:
-                    self._last_result = {
-                        **self._last_result,
-                        "submitted": int(self._last_result.get("submitted") or 0) + 1,
-                        "approved": int(self._last_result.get("approved") or 0) + 1,
-                        "waiting": None,
-                    }
-            return {"ok": True, "symbol": symbol, "status": "submitted"}
-        if outcome == "blocked":
-            self._journal.set_proposition_status(
-                proposition_id, "blocked", note="compliance blocked at submit",
-            )
-            return {"ok": False, "symbol": symbol, "status": "blocked"}
-        self._journal.set_proposition_status(
-            proposition_id, "error" if outcome == "error" else "skipped",
-            note=f"enter outcome: {outcome}",
-        )
-        return {"ok": False, "symbol": symbol, "status": outcome}
-
-    def approve_all_propositions(self) -> Dict[str, Any]:
-        """Approve only pending suggestions that already passed ethics preview.
-
-        Non-compliant rows stay pending for Discard (or later debt fill) —
-        bulk approve never sends them to IBKR.
-        """
-        pending = list(self.pending_propositions())
-        eligible = [prop for prop in pending if prop.get("compliance_ok")]
-        results = [
-            self.approve_proposition(int(prop["id"])) for prop in eligible
-        ]
-        submitted = sum(1 for r in results if r.get("status") == "submitted")
-        return {
-            "ok": True,
-            "count": len(results),
-            "skipped_ineligible": len(pending) - len(eligible),
-            "submitted": submitted,
-            "results": results,
-        }
-
-    def _run_trading_cycle(self) -> Dict[str, Any]:
-        logger.info("Starting trading cycle at %s",
-                    datetime.now(timezone.utc).isoformat())
-
-        snap = self._adapter.get_account_snapshot()
-        self._journal.record(snap)
-        self._portfolio_value = float(snap.net_liquidation)
-        self._settle_open_brackets()
-
+    def _run_trading_cycle(self):
         session = momentum.session_day()
         force_sync = self._last_sync_day != session.isoformat()
-        if force_sync:
-            self._last_sync_day = session.isoformat()
         try:
             self._maybe_sync_data(force=force_sync)
-        except Exception as exc:  # noqa: BLE001 - never let data stop the cycle
-            logger.warning("Automatic data sync failed: %s", exc)
-
-        if self._last_decision_day == session.isoformat():
-            symbols = self._trade_symbols()
-            pending = len(self._journal.pending_propositions())
-            return {"signals": 0, "entries": 0, "proposed": 0, "approved": 0,
-                    "submitted": 0, "blocked": 0, "skipped": 0,
-                    "raised": 0, "exited": 0,
-                    "universe": len(symbols), "strategies_ready": 1,
-                    "decided": False,
-                    "waiting": "validation" if pending else None}
-
-        return self._decide(snap, session)
+            self._last_sync_day = session.isoformat()
+        except Exception as exc:
+            self._journal.alert("IBKR", f"History sync failed · {exc}")
+        if self._stop_event.is_set():
+            return {}
+        view = observe(self._adapter, self._journal)
+        self._settle_open_brackets()
+        # Re-evaluate after an operator change or a transient data gap.
+        # SQLite enforces one proposal per symbol/session, including rejections.
+        return self._decide(view, session)
 
 
 def run_continuous_trading(

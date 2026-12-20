@@ -9,10 +9,13 @@ They require IB Gateway running and logged into the paper account on port 4002.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import math
 import os
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -42,7 +45,7 @@ pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
 
 def _intent(limit_price=1.00, target_price=10_000.0):
-    """Unfillable paper bracket: entry limit far below, TP far above market."""
+    """A sample unapproved bracket."""
     return OrderIntent(
         symbol="AAPL",
         asset_class=AssetClass.EQUITY,
@@ -53,9 +56,9 @@ def _intent(limit_price=1.00, target_price=10_000.0):
         debt_to_market_cap=0.10,
         is_impact_etf=False,
         is_spot_metal=False,
-        limit_price=limit_price,  # far below market: rests, never fills
+        limit_price=limit_price,
         stop_price=0.50,
-        target_price=target_price,  # far above market: unfillable TP
+        target_price=target_price,
     )
 
 
@@ -198,8 +201,8 @@ def test_get_positions_prefers_portfolio_market_value() -> None:
     assert rows[0]["market_value"] == pytest.approx(2550.0)
 
 
-def test_get_positions_fallback_estimates_value_from_avg_cost() -> None:
-    """When portfolio() is empty, positions() still get cost-based market_value."""
+def test_get_positions_does_not_invent_a_mark_from_cost() -> None:
+    """A bare position confirms shares, not their current value."""
     contract = SimpleNamespace(
         symbol="MSFT", conId=2, primaryExchange="SMART", currency="USD",
     )
@@ -219,7 +222,113 @@ def test_get_positions_fallback_estimates_value_from_avg_cost() -> None:
     rows = adapter.get_positions()
     assert len(rows) == 1
     assert rows[0]["symbol"] == "MSFT"
-    assert rows[0]["market_value"] == pytest.approx(1600.0)
+    assert rows[0]["position"] == 4.0
+    assert rows[0]["avg_cost"] == 400.0
+    assert rows[0]["market_value"] is None
+    assert rows[0]["market_price"] is None
+
+
+@pytest.fixture
+def account_adapter(monkeypatch):
+    """A local account event stream with EUR totals and a USD sleeve."""
+    adapter = IBKRAdapter()
+    adapter._account = "DU123"
+    values = [
+        SimpleNamespace(account=adapter.account, tag=tag, currency=ccy, value=v, modelCode="")
+        for tag, ccy, v in [
+            ("NetLiquidation", "EUR", "100000"), ("AvailableFunds", "EUR", "90000"),
+            ("TotalCashValue", "USD", "1000"), ("TotalCashValue", "EUR", "100000"),
+            ("GrossPositionValue", "EUR", "0"), ("ExchangeRate", "USD", "0.8"),
+        ]
+    ]
+    for value in values:
+        adapter._account_update(value)
+    ib = Mock()
+    ib.accountValues.return_value = values
+    monkeypatch.setattr(adapter, "_require_ib", lambda: ib)
+    return adapter, ib
+
+
+def test_exchange_rate_is_fresh_and_scoped_to_account(account_adapter):
+    adapter, ib = account_adapter
+    snap = adapter._read_account_snapshot()
+    ib.accountValues.assert_called_once_with("DU123")
+    assert snap.currency == "EUR" and snap.total_cash_value == 100_000
+    assert snap.rate("EUR") == 1 and snap.rate("USD") == pytest.approx(0.8)
+    assert snap.rate("GBP") is None
+    adapter._updates[("DU123", "ExchangeRate", "USD")] -= timedelta(days=1)
+    assert adapter._read_account_snapshot().rate("USD") is None
+
+
+@pytest.mark.parametrize("tag", [
+    "NetLiquidation", "TotalCashValue", "AvailableFunds", "GrossPositionValue",
+])
+def test_a_fresh_tag_cannot_mask_another_stale_aggregate(account_adapter, tag):
+    adapter, _ = account_adapter
+    adapter._updates[("DU123", tag, "EUR")] -= timedelta(hours=1)
+    with pytest.raises(RuntimeError, match="Stale"):
+        adapter._read_account_snapshot()
+
+
+def test_missing_base_total_cannot_use_the_usd_sleeve(account_adapter):
+    adapter, ib = account_adapter
+    ib.accountValues.return_value = [
+        v for v in ib.accountValues.return_value
+        if not (v.tag == "TotalCashValue" and v.currency == "EUR")
+    ]
+    with pytest.raises(RuntimeError):
+        adapter._read_account_snapshot()
+
+
+@pytest.fixture
+def ib_loop():
+    loop = asyncio.new_event_loop()
+    try:
+        yield loop
+    finally:
+        loop.close()
+
+
+def test_failed_position_read_is_distinct_from_confirmed_empty(account_adapter, ib_loop):
+    adapter, ib = account_adapter
+    ib.wrapper.startReq = AsyncMock(return_value=[])
+    ib.reqPositionsAsync = AsyncMock(side_effect=[TimeoutError("positions timed out"), []])
+    ib.reqAllOpenOrdersAsync = AsyncMock(return_value=[])
+    ib.openTrades.return_value = []
+    ib.portfolio.return_value = []
+    failed = ib_loop.run_until_complete(adapter._portfolio_on_loop())
+    assert failed.positions is None and failed.issues()
+    flat = ib_loop.run_until_complete(adapter._portfolio_on_loop())
+    assert flat.positions == [] and flat.orders == [] and not flat.issues()
+
+
+def test_executions_preserve_stable_ids_and_contract_currency(account_adapter, ib_loop):
+    adapter, ib = account_adapter
+    now = datetime.now(timezone.utc)
+    execution = SimpleNamespace(
+        execId="001.01", clientId=1, time=now, acctNumber="DU123", orderRef="PIT-1",
+        orderId=12, side="SLD", shares=3, price=100.5,
+    )
+    contract = SimpleNamespace(symbol="AAA", currency="USD")
+    ib.reqExecutionsAsync = AsyncMock(return_value=[
+        SimpleNamespace(execution=execution, contract=contract)
+    ])
+    fill, = ib_loop.run_until_complete(adapter._executions_since_on_loop(now))
+    assert ib.reqExecutionsAsync.call_args.args[0].acctCode == "DU123"
+    assert fill["exec_id"] == "001.01" and fill["order_id"] == 12
+    assert fill["quantity"] == 3 and fill["price"] == 100.5
+    assert fill["currency"] == "USD" and fill["account_id"] == "DU123"
+    assert fill["time"] == now
+
+
+def test_audit_mode_never_starts_the_gateway_loop(monkeypatch):
+    adapter = IBKRAdapter()
+    start = Mock()
+    monkeypatch.setattr(config, "AUDIT_MODE", True)
+    monkeypatch.setattr(adapter, "_start_loop", start)
+    with pytest.raises(RuntimeError, match="audit"):
+        adapter.connect()
+    start.assert_not_called()
 
 
 def test_pick_tag_prefers_base_currency() -> None:
@@ -236,34 +345,34 @@ def test_pick_tag_prefers_base_currency() -> None:
 def test_pick_tag_prefers_account_currency_not_usd_when_base_missing() -> None:
     """EUR paper cash must not pick a USD AccruedCash fragment as interest.
 
-    Live Dec-7 failure mode: BASE ledger rows briefly absent, USD tags listed
-    first. Old order took AccruedCash=39 / a shallow USD UnrealizedPnL and the
-    journal residual flipped to fake debit interest while EUR cash still earned
-    credit AccruedCash (~1649).
+    When BASE ledger rows are briefly absent and USD tags are listed
+    first, a shallow USD UnrealizedPnL can distort the residual. The
+    journal would report a debit even when EUR cash earned
+    credit interest.
     """
     values = [
         # USD listed first — the old hardcoded order preferred this wrongly.
-        SimpleNamespace(tag="AccruedCash", value="39.0059005", currency="USD"),
-        SimpleNamespace(tag="AccruedCash", value="1649.58", currency="EUR"),
-        SimpleNamespace(tag="UnrealizedPnL", value="-6349.36", currency="USD"),
-        SimpleNamespace(tag="UnrealizedPnL", value="-11252.0", currency="EUR"),
+        SimpleNamespace(tag="AccruedCash", value="3.125", currency="USD"),
+        SimpleNamespace(tag="AccruedCash", value="125.25", currency="EUR"),
+        SimpleNamespace(tag="UnrealizedPnL", value="-700.0", currency="USD"),
+        SimpleNamespace(tag="UnrealizedPnL", value="-1100.0", currency="EUR"),
         SimpleNamespace(tag="NetLiquidation", value="50000", currency="USD"),
-        SimpleNamespace(tag="NetLiquidation", value="991702.738", currency="EUR"),
+        SimpleNamespace(tag="NetLiquidation", value="99000.50", currency="EUR"),
     ]
     base = _infer_base_currency(values)
     assert base == "EUR"
-    assert _pick_tag(values, "AccruedCash", prefer=base) == pytest.approx(1649.58)
-    assert _pick_tag(values, "UnrealizedPnL", prefer=base) == pytest.approx(-11252.0)
-    assert _pick_tag(values, "NetLiquidation", prefer=base) == pytest.approx(991702.738)
+    assert _pick_tag(values, "AccruedCash", prefer=base) == pytest.approx(125.25)
+    assert _pick_tag(values, "UnrealizedPnL", prefer=base) == pytest.approx(-1100.0)
+    assert _pick_tag(values, "NetLiquidation", prefer=base) == pytest.approx(99000.50)
     # Correct EUR tags keep interest = ΔNetLiq − trading positive (credit).
-    total_change = 991702.738 - 1_001_470.70
+    total_change = 99000.50 - 100_020.50
     trading = _pick_tag(values, "UnrealizedPnL", prefer=base)
     interest = total_change - trading
-    assert interest == pytest.approx(1484.038)
+    assert interest == pytest.approx(80.00)
     assert interest > 0
     # The USD-first bug produces the false negative residual users saw.
     wrong_trading = _pick_tag(values, "UnrealizedPnL")  # no prefer, USD first match
-    assert wrong_trading == pytest.approx(-6349.36)
+    assert wrong_trading == pytest.approx(-700.0)
     assert total_change - wrong_trading < 0
 
 
@@ -294,7 +403,9 @@ def test_reference_price_prefers_bid_ask_mid() -> None:
 
 
 def test_connect_failure_is_explicit_and_never_fake_running(monkeypatch) -> None:
-    """A closed port must raise a clear error, not silently start 'dry-run'."""
+    """Exercise the failed handshake without opening any socket."""
+    connect = AsyncMock(side_effect=ConnectionRefusedError("connection failed"))
+    monkeypatch.setattr("marketmind.broker.ib_adapter.IB.connectAsync", connect)
     monkeypatch.setattr(config, "IBKR_PORT", 45999)
     adapter = IBKRAdapter(
         engine=ImpactExecutionEngine(auto_submit=False),
@@ -302,6 +413,7 @@ def test_connect_failure_is_explicit_and_never_fake_running(monkeypatch) -> None
     )
     with pytest.raises(RuntimeError) as exc:
         adapter.connect()
+    connect.assert_awaited_once()
     message = str(exc.value)
     assert "45999" in message
     assert (
@@ -343,8 +455,8 @@ def test_live_connect_disconnect_reconnect() -> None:
 
 
 @pytest.mark.skipif(not LIVE, reason="set MARKETMIND_IB_INTEGRATION=1 to run against IB Gateway")
-def test_live_market_data_and_bracket_round_trip() -> None:
-    """Receive data and send a safe, unfillable TP/SL bracket, then cancel it."""
+def test_live_market_data_and_unapproved_order_block() -> None:
+    """Receive data. A connected adapter alone cannot authorize any entry."""
     adapter = IBKRAdapter()
     try:
         adapter.connect()
@@ -357,22 +469,8 @@ def test_live_market_data_and_bracket_round_trip() -> None:
         assert contract["symbol"] == "AAPL"
 
         result = adapter.submit_order(_intent())
-        assert result["approved"] is True
-        assert result["submitted"] is True
-        assert result["order_id"] > 0
-        assert result["status"] in ("Submitted", "PreSubmitted", "Filled")
-        assert result["stop_loss_price"] < result["reference_price"]
-        assert result["take_profit_price"] > result["reference_price"]
-        assert result["take_profit_order_id"] is not None
-        assert result["stop_loss_order_id"] != result["order_id"]
-        assert result["take_profit_order_id"] != result["stop_loss_order_id"]
-
-        ids = [
-            result["order_id"],
-            result["take_profit_order_id"],
-            result["stop_loss_order_id"],
-        ]
-        assert adapter.cancel_orders(ids) >= 1
+        assert result["approved"] is False and result["submitted"] is False
+        assert "individual" in result["rejection_reason"]
     finally:
         adapter.disconnect()
 
@@ -405,3 +503,21 @@ def test_live_runner_start_stop() -> None:
         runner.stop()
     assert runner.is_running() is False
     assert runner.is_connected() is False
+
+
+def test_previous_cockpit_blocks_second_gateway_before_connect(monkeypatch):
+    import os
+    adapter = IBKRAdapter()
+    start = Mock()
+    monkeypatch.setattr(config, "AUDIT_MODE", False)
+    monkeypatch.setenv("PIT_PREVIOUS_COCKPIT_PID", str(os.getpid()))
+    monkeypatch.setattr(adapter, "_start_loop", start)
+    with pytest.raises(RuntimeError, match="Previous cockpit"):
+        adapter.connect()
+    start.assert_not_called()
+    monkeypatch.setenv("PIT_PREVIOUS_COCKPIT_PID", "invalid")
+    assert config.gateway_blocked()
+    monkeypatch.setattr(os, "kill", Mock(side_effect=ProcessLookupError()))
+    monkeypatch.setenv("PIT_PREVIOUS_COCKPIT_PID", "12345")
+    assert not config.gateway_blocked()
+    os.kill.assert_called_once_with(12345, 0)

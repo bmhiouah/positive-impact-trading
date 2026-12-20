@@ -6,8 +6,8 @@ No connection settings: the fixed session constants come from
 
 Run with the same interpreter the cockpit uses:
 
-    /Users/badremhiouah/miniconda3/envs/py314/bin/python scripts/ib_connection_probe.py
-    ... --all     # also test data + an unfillable buy with its stop
+    conda run -n py314 python scripts/ib_connection_probe.py
+    ... --all     # also test data and construct a bracket locally
 
 Stages
 ------
@@ -17,8 +17,7 @@ Stages
                  start/stop cycle works (the "Start Algo" use case)
 
 --data     account values, historical bars, delayed quote
---order    place a deliberately unfillable 1-share buy plus its stop,
-           verify IB acknowledges it, then cancel both legs. Nothing bought.
+--order    validate a local bracket using the received quote. No dispatch.
 --all      both.
 
 Exit code 0 = every requested stage passed, 1 = at least one failed.
@@ -85,6 +84,8 @@ def disconnect_now(ib: IB) -> None:
 
 async def connect(timeout: float) -> IB:
     """Open the fixed paper session and complete the handshake on this loop."""
+    if config.AUDIT_MODE:
+        raise ProbeError("Gateway disabled in offline audit")
     ib = IB()
     errors: list[tuple[int, str]] = []
 
@@ -96,7 +97,7 @@ async def connect(timeout: float) -> IB:
         await asyncio.wait_for(
             ib.connectAsync(config.IBKR_HOST, config.IBKR_PORT,
                             clientId=config.IBKR_CLIENT_ID,
-                            timeout=timeout, readonly=False),
+                            timeout=timeout, readonly=True),
             timeout=timeout + 5,
         )
     except Exception as exc:  # noqa: BLE001
@@ -152,13 +153,6 @@ def show_account(ib: IB) -> None:
         raise ProbeError("connected, but no account values were received")
     _ok(f"account data: NetLiquidation={netliq} TotalCashValue={cash} "
         f"({len(values)} value tags)")
-
-
-REJECT_CODES = {
-    201: "order rejected", 202: "order cancelled", 203: "security not available",
-    321: "validation error", 404: "short sale / position constraint",
-    10268: "unsupported legacy order attribute",
-}
 
 
 async def _snapshot_ticker(ib: IB, contract):
@@ -229,12 +223,8 @@ async def _receive_data(ib: IB, symbol: str) -> None:
         raise ProbeError("no price data received from IBKR")
 
 
-async def _bracket_round_trip(ib: IB, symbol: str) -> None:
-    """Place an unfillable buy plus TP+SL sells, then cancel all three legs.
-
-    The entry limit sits 50% below the reference price, so it rests and never
-    fills. TP and stop sit away from the market. No position is opened.
-    """
+async def _check_bracket(ib: IB, symbol: str) -> None:
+    """Build the three legs without bypassing individual approval in Trading."""
     from marketmind.broker.ib_adapter import build_protected_entry
 
     listing = _probe_listings().resolve(symbol)
@@ -257,46 +247,11 @@ async def _bracket_round_trip(ib: IB, symbol: str) -> None:
         ib, "BUY", 1, entry_price, sl_price, target_price=tp_price,
     )
 
-    errors: list[tuple[int, str]] = []
-
-    def on_error(_req_id, code, message, _contract):
-        errors.append((int(code), str(message)))
-
-    ib.errorEvent += on_error
-    trades = []
-    try:
-        for leg in (parent, target, stop_loss):
-            trades.append(ib.placeOrder(contract, leg))
-        _ok(f"ENTRY SENT: id={parent.orderId} BUY 1 {symbol} "
-            f"LMT {entry_price} · TP {tp_price} (id={target.orderId}) "
-            f"· stop {sl_price} (id={stop_loss.orderId}) "
-            f"· ref={reference:.2f}")
-
-        accepted = {"Submitted", "PreSubmitted", "Filled"}
-        status = ""
-        for _ in range(50):  # up to ~10 seconds
-            await asyncio.sleep(0.2)
-            status = trades[0].orderStatus.status
-            if status in accepted or status in {"Cancelled", "Inactive", "ApiCancelled"}:
-                break
-        for code, message in errors:
-            if code in REJECT_CODES:
-                raise ProbeError(f"IB rejected the bracket ({code} "
-                                 f"{REJECT_CODES[code]}: {message})")
-        if status not in accepted:
-            raise ProbeError(f"bracket NOT accepted by IB (status={status!r})")
-        _ok(f"ENTRY ACCEPTED by IB: status={status} "
-            f"permId={trades[0].order.permId}")
-    finally:
-        for trade in trades:
-            if not trade.isDone():
-                ib.cancelOrder(trade.order)
-        for _ in range(25):
-            await asyncio.sleep(0.2)
-            if all(t.isDone() for t in trades):
-                break
-        _ok(f"ENTRY CANCELLED: {sum(t.isDone() for t in trades)}/3 legs done")
-        ib.errorEvent -= on_error
+    if (stop_loss.parentId != parent.orderId or target.parentId != parent.orderId
+            or not stop_loss.ocaGroup or stop_loss.ocaGroup != target.ocaGroup
+            or not sl_price < entry_price < tp_price):
+        raise ProbeError("Invalid local bracket")
+    _ok(f"Built a local {symbol} bracket. No order sent.")
 
 
 async def main(args: argparse.Namespace) -> int:
@@ -340,9 +295,9 @@ async def main(args: argparse.Namespace) -> int:
                 failures += 1
 
         if args.order or args.all:
-            print("\n[extra] TP/SL BRACKET ROUND-TRIP (place -> accept -> cancel)")
+            print("\n[extra] LOCAL TP/SL BRACKET CHECK")
             try:
-                await _bracket_round_trip(ib, args.symbol)
+                await _check_bracket(ib, args.symbol)
             except Exception as exc:  # noqa: BLE001
                 _fail(str(exc))
                 failures += 1
@@ -365,7 +320,7 @@ if __name__ == "__main__":
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--symbol", default=DEFAULT_SYMBOL)
     parser.add_argument("--data", action="store_true", help="test receiving market/account data")
-    parser.add_argument("--order", action="store_true", help="test a TP/SL bracket place + cancel")
+    parser.add_argument("--order", action="store_true", help="check a local TP/SL bracket without dispatch")
     parser.add_argument("--all", action="store_true", help="test data AND brackets")
     parsed = parser.parse_args()
 

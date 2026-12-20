@@ -8,7 +8,10 @@ from types import SimpleNamespace
 from marketmind import ib_compat  # noqa: F401 - before ib_insync imports
 from marketmind.broker.ib_adapter import format_gateway_error
 from marketmind.cockpit.state import CockpitState, refresh_snapshot
+from marketmind.data import DataStore
 from marketmind.data.models import AccountSnapshot
+from marketmind.journal import PaperJournal
+from marketmind.portfolio import Portfolio
 
 
 def test_format_empty_timeout_is_actionable() -> None:
@@ -58,7 +61,7 @@ def test_format_does_not_double_wrap_clean_message() -> None:
     assert format_gateway_error(RuntimeError(clean)) == clean
 
 
-def test_refresh_snapshot_clears_stale_errors(monkeypatch) -> None:
+def test_refresh_snapshot_clears_stale_errors(monkeypatch, tmp_path) -> None:
     """A successful Read Account must not leave a prior Start Algo error on screen."""
     state = CockpitState(
         ibkr_last_error="stale gateway failure",
@@ -68,12 +71,15 @@ def test_refresh_snapshot_clears_stale_errors(monkeypatch) -> None:
 
     class FakeAdapter:
         def connect(self):
-            return SimpleNamespace(account="DUR251791", server_version=151)
+            return SimpleNamespace(account="DU_TEST", server_version=151)
+
+        def get_portfolio(self):
+            return Portfolio(snapshot=self.get_account_snapshot(), positions=[], orders=[])
 
         def get_account_snapshot(self):
             return AccountSnapshot(
                 timestamp_utc=datetime.now(timezone.utc),
-                account_id="DUR251791",
+                account_id="DU_TEST",
                 source="IBKR",
                 net_liquidation=1_000_000.0,
                 total_cash_value=1_000_000.0,
@@ -95,33 +101,21 @@ def test_refresh_snapshot_clears_stale_errors(monkeypatch) -> None:
         def executions_since(self, _since):
             return []
 
-    class FakeJournal:
-        def ensure_baseline(self, snapshot):
-            return SimpleNamespace(
-                recorded_at_utc=snapshot.timestamp_utc.isoformat(),
-                account_id=snapshot.account_id,
-                original_capital=snapshot.net_liquidation,
-            )
-
-        def record(self, _snapshot):
-            return None
-
-        def oldest_open_at(self):
-            return None
-
+    journal = PaperJournal(DataStore(tmp_path / "gateway.db"))
+    monkeypatch.setattr("marketmind.cockpit.state.get_journal", lambda: journal)
     monkeypatch.setattr("marketmind.cockpit.state.get_state", lambda: state)
-    monkeypatch.setattr("marketmind.cockpit.state.get_journal", lambda: FakeJournal())
     monkeypatch.setattr("marketmind.broker.IBKRAdapter", FakeAdapter)
 
     assert refresh_snapshot() is True
     assert state.refresh_error is None
     assert state.ibkr_last_error is None
     assert state.algo_last_error is None
-    assert state.ibkr_account == "DUR251791"
-    assert state.live_snapshot is not None
+    assert state.ibkr_account == "DU_TEST"
+    assert journal.portfolio().positions == []
+    assert journal.portfolio().recent
 
 
-def test_refresh_snapshot_formats_gateway_down(monkeypatch) -> None:
+def test_refresh_snapshot_formats_gateway_down(monkeypatch, tmp_path) -> None:
     state = CockpitState()
 
     class DownAdapter:
@@ -131,6 +125,8 @@ def test_refresh_snapshot_formats_gateway_down(monkeypatch) -> None:
         def disconnect(self):
             return None
 
+    journal = PaperJournal(DataStore(tmp_path / "gateway.db"))
+    monkeypatch.setattr("marketmind.cockpit.state.get_journal", lambda: journal)
     monkeypatch.setattr("marketmind.cockpit.state.get_state", lambda: state)
     monkeypatch.setattr("marketmind.broker.IBKRAdapter", DownAdapter)
 

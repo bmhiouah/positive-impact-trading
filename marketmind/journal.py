@@ -1,30 +1,39 @@
-"""The paper-trading journal — one clean, append-only record for this lab.
+"""Paper account observations, daily balances, decisions and execution history.
 
-Three small tables hold everything the cockpit needs:
-
-``paper_baseline``  one immutable row: the ORIGINAL paper money, read from the
-                    IBKR account via the API the first time the tool runs.
-``paper_daily``     one row per UTC day: net liquidation, cash, equity invested
-                    and P&L against the original money. Re-running the tool on
-                    the same day updates that row instead of piling up noise.
-``paper_orders``    one row per entry actually sent. ``outcome`` stays ``open``
-                    until the stop fill, or the momentum exit, is read back.
-
-Capital is never a parameter here. Every number comes from IBKR.
+Order receipts document submissions. Only the broker snapshot describes holdings.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from marketmind.data.models import AccountSnapshot
+from marketmind.portfolio import Portfolio
 from marketmind.data.storage import DataStore
 
 logger = logging.getLogger(__name__)
+
+
+def bracket_levels(row):
+    """Require both protective levels on a suggestion, including old rows."""
+    levels = []
+    for key in ("entry_ref", "stop_price", "target_price"):
+        try:
+            price = float(row.get(key))
+        except (TypeError, ValueError):
+            raise ValueError(f"Missing or invalid {key}") from None
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError(f"Invalid {key}")
+        levels.append(price)
+    entry, stop, target = levels
+    if not stop < entry < target:
+        raise ValueError("Expected stop_price < entry_ref < target_price")
+    return entry, stop, target
 
 
 def _utcnow() -> str:
@@ -228,6 +237,24 @@ class PaperJournal:
             )
             """
         )
+        c.executescript("""
+            CREATE TABLE IF NOT EXISTS paper_portfolio (
+                id INTEGER PRIMARY KEY CHECK (id=1), payload TEXT, last_error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS paper_decisions (
+                id INTEGER PRIMARY KEY, at_utc TEXT NOT NULL, symbol TEXT NOT NULL,
+                decision TEXT NOT NULL, parameters TEXT NOT NULL, reason TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS paper_executions (
+                exec_id TEXT PRIMARY KEY, bracket_id INTEGER NOT NULL, order_id INTEGER NOT NULL,
+                symbol TEXT NOT NULL, leg TEXT NOT NULL, quantity REAL NOT NULL, price REAL NOT NULL,
+                currency TEXT, at_utc TEXT
+            );
+            CREATE TABLE IF NOT EXISTS paper_alerts (
+                at_utc TEXT NOT NULL, symbol TEXT NOT NULL, message TEXT NOT NULL,
+                UNIQUE(symbol, message)
+            );
+        """)
         self._migrate()
         c.commit()
 
@@ -246,7 +273,17 @@ class PaperJournal:
                 "interest_pnl": "REAL NOT NULL DEFAULT 0",
                 "currency": "TEXT NOT NULL DEFAULT 'USD'",
             },
+            "paper_propositions": {
+                "decision_id": "INTEGER",
+                "currency": "TEXT",
+                "order_ref": "TEXT",
+                "dispatch_at_utc": "TEXT",
+            },
             "paper_orders": {
+                "proposition_id": "INTEGER",
+                "currency": "TEXT",
+                "entry_filled": "REAL NOT NULL DEFAULT 0",
+                "exit_filled": "REAL NOT NULL DEFAULT 0",
                 "outcome": "TEXT NOT NULL DEFAULT 'open'",
                 "exit_price": "REAL",
                 "result_pnl": "REAL",
@@ -254,78 +291,99 @@ class PaperJournal:
                 "exit_order_id": "INTEGER",
             },
         }
+        legacy = False
         for table, columns in additions.items():
             existing = {
                 row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")
             }
             for name, ddl in columns.items():
                 if name not in existing:
+                    legacy |= name == "interest_pnl"
                     self.conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"
                     )
-        # Legacy flat-cash rows (AccruedCash not yet recorded) still need the
-        # residual fill so early charts do not claim "no interest".
-        self.conn.execute(
-            """UPDATE paper_daily
-                  SET interest_pnl = pnl_vs_original - trading_pnl
-                WHERE interest_pnl = 0
-                  AND pnl_vs_original <> trading_pnl
-                  AND COALESCE(accrued_cash, 0) = 0"""
-        )
-        self._backfill_original_accrued()
-        self._recompute_interest_from_accrued()
-        # Keep blocked rows: the cockpit journal explains compliance refusals
-        # (missing debt ratio, excluded sector). They never count as trades.
+        self.conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS paper_one_bracket
+                             ON paper_orders(proposition_id) WHERE proposition_id IS NOT NULL""")
+        if legacy:
+            self.conn.execute("""UPDATE paper_daily SET interest_pnl = pnl_vs_original
+                                 WHERE accrued_cash = 0 AND trading_pnl = 0 AND equity = 0""")
         self.conn.commit()
 
-    def _backfill_original_accrued(self) -> None:
-        """Recover baseline AccruedCash for DBs created before it was stored.
+    def _rows(self, sql, args=()):
+        cur = self.conn.execute(sql, args)
+        keys = [col[0] for col in cur.description]
+        return [dict(zip(keys, r)) for r in cur]
 
-        On early days the residual matched AccruedCash, so
-        ``accrued_cash - interest_pnl`` reconstructs the opening accrued
-        balance. Prefer the earliest accrued day so a later FX-poisoned
-        residual cannot rewrite the baseline.
-        """
-        row = self.conn.execute(
-            "SELECT original_accrued_cash FROM paper_baseline WHERE id = 1"
-        ).fetchone()
-        if row is None:
-            return
-        if abs(float(row[0] or 0.0)) > 1e-9:
-            return
-        inferred = self.conn.execute(
-            """SELECT accrued_cash - interest_pnl FROM paper_daily
-               WHERE accrued_cash IS NOT NULL AND accrued_cash <> 0
-               ORDER BY date_utc ASC LIMIT 1"""
-        ).fetchone()
-        if inferred is None:
-            return
-        self.conn.execute(
-            "UPDATE paper_baseline SET original_accrued_cash = ? WHERE id = 1",
-            (float(inferred[0]),),
-        )
+    def alert(self, symbol, message):
+        with self.conn:
+            self.conn.execute("INSERT OR IGNORE INTO paper_alerts VALUES (?,?,?)",
+                              (_utcnow(), symbol, message))
 
-    def _recompute_interest_from_accrued(self) -> None:
-        """Rewrite accrued days from AccruedCash so FX cannot look like a loan.
+    def alerts(self):
+        return self._rows("SELECT * FROM paper_alerts ORDER BY at_utc DESC")
 
-        Rows that never stored AccruedCash keep their residual interest.
-        ``trading_pnl`` is restated as ``pnl_vs_original - interest_pnl`` so the
-        stacked journal chart still sums to the total change. Realized and
-        unrealized columns stay as the last IBKR tags that were stored.
-        """
-        base = self.conn.execute(
-            "SELECT original_accrued_cash FROM paper_baseline WHERE id = 1"
-        ).fetchone()
-        if base is None:
-            return
-        original_accrued = float(base[0] or 0.0)
-        self.conn.execute(
-            """UPDATE paper_daily
-                  SET interest_pnl = accrued_cash - ?,
-                      trading_pnl = pnl_vs_original - (accrued_cash - ?)
-                WHERE COALESCE(accrued_cash, 0) <> 0""",
-            (original_accrued, original_accrued),
-        )
+    def read_failed(self, reason):
+        with self.conn:
+            self.conn.execute("""INSERT INTO paper_portfolio(id,last_error) VALUES(1,?)
+                              ON CONFLICT(id) DO UPDATE SET last_error=excluded.last_error""",
+                              (f"{_utcnow()[:19]} UTC · {reason}",))
+
+    def record_portfolio(self, view: Portfolio):
+        snap = view.snapshot
+        base = self.baseline()
+        if (not snap.account_id or not snap.account_id.startswith("D")
+                or not _is_currency_code(snap.currency)
+                or base and (base.account_id != snap.account_id or base.currency != snap.currency)):
+            raise ValueError("Paper account or base currency mismatch")
+        if not {"total_cash_value", "available_funds", "gross_position_value",
+                "currency"} <= snap.model_fields_set or snap.gross_position_value < 0:
+            raise ValueError("Incomplete account totals")
+        if not Portfolio(snapshot=snap).recent or not all(map(math.isfinite, (
+                snap.total_cash_value, snap.net_liquidation, snap.available_funds,
+                snap.gross_position_value))):
+            raise ValueError("Stale or invalid account totals")
+        self.ensure_baseline(snap)
+        with self._lock, self.conn:
+            self.conn.execute("""INSERT OR REPLACE INTO paper_portfolio(id,payload)
+                                 VALUES (1,?)""", (view.model_dump_json(),))
+            self.record(snap)
+
+    def portfolio(self) -> Portfolio | None:
+        row = self.conn.execute("SELECT payload,last_error FROM paper_portfolio").fetchone()
+        if row and row[0]:
+            view = Portfolio.model_validate_json(row[0])
+            if row[1]:
+                view.error = row[1]
+            return view
+        # Legacy daily totals have neither position details nor working orders.
+        latest, base = self.latest(), self.baseline()
+        if not latest or not base:
+            return None
+        return Portfolio(legacy=True, error=row[1] if row else "", snapshot=AccountSnapshot(
+            timestamp_utc=latest["updated_at_utc"], account_id=base.account_id,
+            currency=latest["currency"], net_liquidation=latest["net_liquidation"],
+            gross_position_value=latest["equity"], accrued_cash=latest["accrued_cash"],
+        ))
+
+    def decide_strategy(self, symbol, decision, parameters, reason):
+        if decision not in ("active", "paused", "excluded") or not reason.strip():
+            raise ValueError("Choose a strategy decision and give a reason")
+        with self._lock, self.conn:
+            cur = self.conn.execute("""INSERT INTO paper_decisions
+                    (at_utc,symbol,decision,parameters,reason) VALUES (?,?,?,?,?)""",
+                    (_utcnow(), symbol, decision, parameters, reason.strip()))
+            self.conn.execute("""UPDATE paper_propositions SET status='expired',
+                resolved_at_utc=?,note='Strategy decision changed'
+                WHERE symbol=? AND status='pending'""", (_utcnow(), symbol))
+            return cur.lastrowid
+
+    def decisions(self):
+        return self._rows("SELECT * FROM paper_decisions ORDER BY id DESC")
+
+    def decision(self, symbol):
+        rows = self._rows("SELECT * FROM paper_decisions WHERE symbol=? ORDER BY id DESC LIMIT 1",
+                          (symbol,))
+        return rows[0] if rows else None
 
     # ------------------------------------------------------------------
     # Baseline (the original paper money)
@@ -377,25 +435,7 @@ class PaperJournal:
                         (reported, reported),
                     )
                     changed = True
-                # Opening AccruedCash is also metadata: fill once when the
-                # column was added after the baseline row already existed.
-                if abs(float(existing.original_accrued_cash or 0.0)) < 1e-9:
-                    self._backfill_original_accrued()
-                    existing = self.baseline() or existing
-                    if (existing is not None
-                            and abs(float(existing.original_accrued_cash or 0.0)) < 1e-9
-                            and abs(float(snapshot.accrued_cash or 0.0)) > 1e-9):
-                        # No history to infer from; trust the first API value
-                        # seen after the column existed (never overwrite later).
-                        self.conn.execute(
-                            "UPDATE paper_baseline SET original_accrued_cash = ? "
-                            "WHERE id = 1",
-                            (float(snapshot.accrued_cash or 0.0),),
-                        )
-                        changed = True
                 if changed:
-                    self.conn.commit()
-                    self._recompute_interest_from_accrued()
                     self.conn.commit()
                     existing = self.baseline()
                 return existing
@@ -593,6 +633,8 @@ class PaperJournal:
         status: str,
         account_id: Optional[str] = None,
         note: Optional[str] = None,
+        currency: Optional[str] = None,
+        proposition_id: Optional[int] = None,
     ) -> None:
         with self._lock:
             self.conn.execute(
@@ -600,31 +642,19 @@ class PaperJournal:
                    (timestamp_utc, account_id, symbol, side, quantity,
                     entry_order_id, entry_type, entry_price, reference_price,
                     take_profit_order_id, take_profit_price,
-                    stop_loss_order_id, stop_loss_price, status, note)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    stop_loss_order_id, stop_loss_price, status, note, currency, proposition_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (_utcnow(), account_id, symbol, side, float(quantity),
                  entry_order_id, entry_type, entry_price, reference_price,
                  take_profit_order_id, take_profit_price,
-                 stop_loss_order_id, stop_loss_price, status, note),
+                 stop_loss_order_id, stop_loss_price, status, note, currency, proposition_id),
             )
             self.conn.commit()
 
     def orders(self, limit: int = 100) -> List[Dict[str, Any]]:
-        rows = self.conn.execute(
-            """SELECT timestamp_utc, symbol, side, quantity, entry_order_id,
-                      entry_type, entry_price, reference_price,
-                      take_profit_order_id, take_profit_price,
-                      stop_loss_order_id, stop_loss_price, status, note,
-                      outcome, exit_price, result_pnl, closed_at_utc
-               FROM paper_orders ORDER BY id DESC LIMIT ?""",
-            (int(limit),),
-        ).fetchall()
-        keys = ("timestamp_utc", "symbol", "side", "quantity", "entry_order_id",
-                "entry_type", "entry_price", "reference_price",
-                "take_profit_order_id", "take_profit_price",
-                "stop_loss_order_id", "stop_loss_price", "status", "note",
-                "outcome", "exit_price", "result_pnl", "closed_at_utc")
-        return [dict(zip(keys, row)) for row in rows]
+        return self._rows("""SELECT *,
+                             COALESCE(NULLIF(entry_filled,0),quantity)-exit_filled AS remaining
+                             FROM paper_orders ORDER BY id DESC LIMIT ?""", (int(limit),))
 
     def trades(self, limit: int = 500) -> List[Dict[str, Any]]:
         """Brackets that were actually sent. Refusals and send failures are out."""
@@ -635,33 +665,28 @@ class PaperJournal:
         ]
 
     def open_trades(self) -> List[Dict[str, Any]]:
-        """Entries that were sent and have not closed."""
-        rows = self.conn.execute(
-            """SELECT id, timestamp_utc, symbol, quantity, entry_price,
-                      reference_price, stop_loss_order_id, stop_loss_price,
-                      exit_order_id, take_profit_order_id, take_profit_price
-               FROM paper_orders
-               WHERE lower(COALESCE(outcome, 'open')) = 'open'
-                 AND lower(status) NOT IN
-                     ('blocked', 'error', 'failed', 'rejected')
-               ORDER BY id ASC"""
-        ).fetchall()
-        keys = ("id", "timestamp_utc", "symbol", "quantity", "entry_price",
-                "reference_price", "stop_loss_order_id", "stop_loss_price",
-                "exit_order_id", "take_profit_order_id", "take_profit_price")
-        return [dict(zip(keys, row)) for row in rows]
+        """Unsettled orders. Without buy fills, remaining is the unresolved order size."""
+        return self._rows("""SELECT o.*,d.parameters,p.order_ref,
+               COALESCE(NULLIF(o.entry_filled,0),o.quantity)-o.exit_filled AS remaining
+               FROM paper_orders o
+               LEFT JOIN paper_propositions p ON p.id=o.proposition_id
+               LEFT JOIN paper_decisions d ON d.id=p.decision_id
+               WHERE lower(COALESCE(o.outcome, 'open')) = 'open'
+                 AND lower(o.status) NOT IN ('blocked','error','failed','rejected')
+               ORDER BY o.id ASC""")
 
-    def set_stop(self, symbol: str, stop_price: float) -> None:
+    def set_stop(self, symbol: str, stop_price: float, *, bracket_id=None) -> None:
         """Record a trailed stop on the open entry for this symbol."""
         with self._lock:
             self.conn.execute(
                 """UPDATE paper_orders
                       SET stop_loss_price = ?
                     WHERE symbol = ?
+                      AND (? IS NULL OR id = ?)
                       AND lower(COALESCE(outcome, 'open')) = 'open'
                       AND lower(status) NOT IN
                           ('blocked', 'error', 'failed', 'rejected')""",
-                (float(stop_price), symbol),
+                (float(stop_price), symbol, bracket_id, bracket_id),
             )
             self.conn.commit()
 
@@ -764,137 +789,138 @@ class PaperJournal:
             return int(cur.rowcount or 0)
 
     def record_propositions(self, rows: List[Dict[str, Any]]) -> List[int]:
-        """Insert sized entry ideas as ``pending``. Returns new row ids.
-
-        Every suggestion must carry a stop and take-profit price — the
-        semi-manual gate reviews both before any IBKR submit.
-        """
+        """Insert sized entry ideas as ``pending``. Returns new row ids."""
         ids: List[int] = []
         if not rows:
             return ids
-        with self._lock:
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
             for row in rows:
-                entry = float(row["entry_ref"])
-                stop = float(row["stop_price"])
-                target = row.get("target_price")
-                if target is None:
-                    raise ValueError(
-                        f"proposition for {row.get('symbol')} missing target_price"
-                    )
-                target_f = float(target)
-                if not (0 < stop < entry):
-                    raise ValueError(
-                        f"proposition for {row.get('symbol')} has invalid stop "
-                        f"{stop} vs entry {entry}"
-                    )
-                if not (target_f > entry):
-                    raise ValueError(
-                        f"proposition for {row.get('symbol')} has invalid "
-                        f"take-profit {target_f} vs entry {entry}"
-                    )
-                cur = self.conn.execute(
-                    """INSERT INTO paper_propositions
-                       (created_at_utc, session_date, symbol, quantity,
-                        entry_ref, stop_price, target_price, rationale,
-                        strategy_key, rank, score, compliance_ok,
-                        compliance_note, status, account_id, note)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                               'pending', ?, ?)""",
-                    (
-                        _utcnow(),
-                        str(row["session_date"]),
-                        str(row["symbol"]),
-                        float(row["quantity"]),
-                        entry,
-                        stop,
-                        target_f,
-                        row.get("rationale"),
-                        row.get("strategy_key"),
-                        int(row.get("rank") or 0),
-                        float(row.get("score") or 0.0),
-                        1 if row.get("compliance_ok") else 0,
-                        row.get("compliance_note"),
-                        row.get("account_id"),
-                        row.get("note"),
-                    ),
-                )
-                ids.append(int(cur.lastrowid))
-            self.conn.commit()
+                entry, stop, target = bracket_levels(row)
+                # Preserve historic duplicates. Prevent new ones across threads,
+                # sessions (uncertain sends), restarts and a same-day rejection.
+                if self.conn.execute("""SELECT 1 FROM paper_propositions
+                        WHERE symbol=? AND (session_date=? AND status!='expired'
+                            OR status IN ('sending','uncertain')) LIMIT 1""",
+                        (row["symbol"], row["session_date"])).fetchone():
+                    continue
+                cur = self.conn.execute("""INSERT INTO paper_propositions
+                    (created_at_utc,session_date,symbol,quantity,entry_ref,stop_price,
+                     target_price,rationale,strategy_key,rank,score,compliance_ok,
+                     compliance_note,account_id,note,decision_id,currency)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (_utcnow(), row["session_date"], row["symbol"], row["quantity"],
+                     entry, stop, target,
+                     row.get("rationale"), row.get("strategy_key"), row.get("rank", 0),
+                     row.get("score", 0), int(bool(row.get("compliance_ok"))),
+                     row.get("compliance_note"), row.get("account_id"), row.get("note"),
+                     row.get("decision_id"), row.get("currency")))
+                ids.append(cur.lastrowid)
         return ids
 
-    def pending_propositions(self) -> List[Dict[str, Any]]:
-        """Open suggestions waiting for Approve / Discard in the cockpit."""
-        rows = self.conn.execute(
-            """SELECT id, created_at_utc, session_date, symbol, quantity,
-                      entry_ref, stop_price, target_price, rationale,
-                      strategy_key, rank, score, compliance_ok,
-                      compliance_note, status, account_id, note
-               FROM paper_propositions
-               WHERE lower(status) = 'pending'
-               ORDER BY rank ASC, id ASC"""
-        ).fetchall()
-        keys = (
-            "id", "created_at_utc", "session_date", "symbol", "quantity",
-            "entry_ref", "stop_price", "target_price", "rationale",
-            "strategy_key", "rank", "score", "compliance_ok",
-            "compliance_note", "status", "account_id", "note",
-        )
-        out = []
-        for row in rows:
-            item = dict(zip(keys, row))
-            item["compliance_ok"] = bool(item["compliance_ok"])
-            out.append(item)
-        return out
+    def propositions(self):
+        return self._rows("SELECT * FROM paper_propositions ORDER BY id DESC")
 
-    def discard_proposition(self, proposition_id: int,
-                            note: str = "discarded in cockpit") -> bool:
-        """Journal-only discard — no IBKR call. Works with algo stopped."""
-        return self.set_proposition_status(
-            int(proposition_id), "discarded", note=note,
-        )
+    def pending_propositions(self):
+        return self._rows("SELECT * FROM paper_propositions WHERE status='pending' ORDER BY rank,id")
 
-    def get_proposition(self, proposition_id: int) -> Optional[Dict[str, Any]]:
-        row = self.conn.execute(
-            """SELECT id, created_at_utc, session_date, symbol, quantity,
-                      entry_ref, stop_price, target_price, rationale,
-                      strategy_key, rank, score, compliance_ok,
-                      compliance_note, status, account_id, note
-               FROM paper_propositions WHERE id = ?""",
-            (int(proposition_id),),
-        ).fetchone()
-        if row is None:
-            return None
-        keys = (
-            "id", "created_at_utc", "session_date", "symbol", "quantity",
-            "entry_ref", "stop_price", "target_price", "rationale",
-            "strategy_key", "rank", "score", "compliance_ok",
-            "compliance_note", "status", "account_id", "note",
-        )
-        item = dict(zip(keys, row))
-        item["compliance_ok"] = bool(item["compliance_ok"])
-        return item
+    def get_proposition(self, proposition_id):
+        rows = self._rows("SELECT * FROM paper_propositions WHERE id=?", (proposition_id,))
+        return rows[0] if rows else None
 
-    def set_proposition_status(
-        self,
-        proposition_id: int,
-        status: str,
-        *,
-        note: Optional[str] = None,
-    ) -> bool:
-        """Update one proposition's status. Returns False when missing."""
-        with self._lock:
-            existing = self.get_proposition(proposition_id)
-            if existing is None:
-                return False
-            self.conn.execute(
-                """UPDATE paper_propositions
-                      SET status = ?, resolved_at_utc = ?,
-                          note = COALESCE(?, note)
-                    WHERE id = ?""",
-                (str(status), _utcnow(), note, int(proposition_id)),
-            )
-            self.conn.commit()
-            return True
+    def discard_proposition(self, proposition_id, note="Discarded in cockpit"):
+        """A journal-only decision, including while the runner is stopped."""
+        return self.set_proposition_status(proposition_id, "discarded", note=note)
+
+    def set_proposition_status(self, proposition_id, status, *, note=None, expected="pending"):
+        with self._lock, self.conn:
+            cur = self.conn.execute("""UPDATE paper_propositions
+                SET status=?,resolved_at_utc=?,note=COALESCE(?,note)
+                WHERE id=? AND status=?""",
+                (status, _utcnow(), note, proposition_id, expected))
+            return cur.rowcount == 1
+
+    def reserve(self, proposition_id):
+        """Commit before any broker side effect. A crash leaves an interlock."""
+        with self._lock, self.conn:
+            cur = self.conn.execute("""UPDATE paper_propositions AS p
+                SET status='sending',resolved_at_utc=?,order_ref='PIT-'||session_date||'-'||id
+                WHERE id=? AND status='pending'
+                  AND compliance_ok=1 AND 0 < stop_price AND stop_price < entry_ref
+                  AND target_price > entry_ref
+                  AND decision_id=(SELECT MAX(id) FROM paper_decisions WHERE symbol=p.symbol)
+                  AND EXISTS (SELECT 1 FROM paper_decisions WHERE id=p.decision_id AND decision='active')
+                  AND EXISTS (SELECT 1 FROM instruments WHERE symbol=p.symbol AND active=1)
+                  AND NOT EXISTS (SELECT 1 FROM paper_propositions q
+                    WHERE q.status IN ('sending','uncertain') OR (q.symbol=p.symbol
+                    AND q.session_date=p.session_date AND q.status IN ('submitted','rejected','discarded')))
+                """, (_utcnow(), proposition_id))
+            return cur.rowcount == 1
+
+    def claim_dispatch(self, intent, account, currency, session, decision_id) -> bool:
+        """Consume the exact approved reservation once, immediately before dispatch."""
+        with self._lock, self.conn:
+            cur = self.conn.execute("""UPDATE paper_propositions AS p SET dispatch_at_utc=?
+                WHERE status='sending' AND dispatch_at_utc IS NULL AND order_ref=?
+                  AND compliance_ok=1
+                  AND symbol=? AND quantity=? AND entry_ref=? AND stop_price=? AND target_price=?
+                  AND account_id=? AND currency=? AND session_date=? AND decision_id=?
+                  AND EXISTS (SELECT 1 FROM instruments WHERE symbol=p.symbol AND active=1)
+                  AND decision_id=(SELECT MAX(id) FROM paper_decisions WHERE symbol=p.symbol)
+                """, (_utcnow(), intent.order_ref, intent.symbol, intent.quantity,
+                      intent.limit_price, intent.stop_price, intent.target_price, account,
+                      currency, session.isoformat(), decision_id))
+            return cur.rowcount == 1
+
+    def recover_submissions(self, view: Portfolio) -> int:
+        """Recover a durable receipt, or an exact live bracket. Never resubmit."""
+        if not view.recent:
+            return 0
+        count = 0
+        rows = self._rows("""SELECT * FROM paper_propositions
+            WHERE status IN ('sending','uncertain') AND account_id=?""",
+            (view.snapshot.account_id,))
+        for prop in rows:
+            receipt = self.conn.execute("""SELECT 1 FROM paper_orders
+                WHERE proposition_id=? AND account_id=? AND symbol=?
+                AND entry_order_id IS NOT NULL AND take_profit_order_id IS NOT NULL
+                AND stop_loss_order_id IS NOT NULL""",
+                (prop["id"], prop["account_id"], prop["symbol"])).fetchone()
+            if not receipt:
+                matches = [o for o in view.orders or [] if prop["order_ref"]
+                           and o.get("reference") == prop["order_ref"]
+                           and o.get("client_id") == 1 and o["symbol"] == prop["symbol"]
+                           and o.get("account_id") == prop["account_id"]
+                           and o.get("currency") == prop["currency"]
+                           and o.get("quantity") == prop["quantity"]
+                           and o.get("status") in ("PreSubmitted", "Submitted")]
+                legs = {(o["side"], o["order_type"]): o for o in matches}
+                parent = legs.get(("BUY", "LMT"))
+                stop = legs.get(("SELL", "STP"))
+                target = legs.get(("SELL", "LMT"))
+                if (len(matches) != 3 or not parent or not stop or not target
+                        or not parent.get("con_id") or parent.get("time_in_force") != "DAY"
+                        or len({o.get("con_id") for o in matches}) != 1
+                        or len({o.get("order_id") for o in matches if o.get("order_id")}) != 3
+                        or parent.get("limit_price") != prop["entry_ref"]
+                        or stop.get("stop_price") != prop["stop_price"]
+                        or target.get("limit_price") != prop["target_price"]
+                        or not parent.get("order_id") or not stop.get("oca")
+                        or stop["oca"] != target.get("oca")
+                        or any(o.get("parent_id") != parent["order_id"]
+                               or o.get("time_in_force") != "GTC" for o in (stop, target))):
+                    continue
+                self.record_bracket(
+                    symbol=prop["symbol"], side="BUY", quantity=prop["quantity"],
+                    entry_order_id=parent["order_id"], entry_type="LMT", entry_price=None,
+                    reference_price=prop["entry_ref"], take_profit_order_id=target["order_id"],
+                    take_profit_price=prop["target_price"], stop_loss_order_id=stop["order_id"],
+                    stop_loss_price=prop["stop_price"], status=parent["status"],
+                    account_id=prop["account_id"], note="Recovered from IBKR order reference",
+                    currency=prop["currency"], proposition_id=prop["id"])
+            count += self.set_proposition_status(prop["id"], "submitted",
+                note="Matched bracket after interruption", expected=prop["status"])
+        return count
 
     def has_submitted_entry(self, symbol: str) -> bool:
         """True when this symbol already had a bracket actually sent to IBKR.
@@ -938,68 +964,86 @@ class PaperJournal:
         ).fetchone()
         return row[0] if row and row[0] else None
 
+    def executions(self):
+        return self._rows("SELECT * FROM paper_executions ORDER BY at_utc DESC,rowid DESC")
+
     def settle(self, fills: List[Dict[str, Any]]) -> int:
-        """Close an open bracket when its take-profit or stop fill is known.
-
-        ``fills`` are executions already read from IBKR. Each one needs
-        ``order_id`` and ``price``. The result is ``(exit − entry) × quantity``
-        for a long, before commission. A bracket with no closing fill stays open.
-        """
-        by_order: Dict[int, Dict[str, Any]] = {}
-        for fill in fills:
-            order_id = fill.get("order_id")
-            if order_id is None:
-                continue
-            by_order[int(order_id)] = fill
-        if not by_order:
+        """Replay-safe execution ledger. Only identified quantities change balances."""
+        if not fills:
             return 0
-
-        rows = self.conn.execute(
-            """SELECT id, quantity, entry_order_id, entry_price, reference_price,
-                      take_profit_order_id, stop_loss_order_id, exit_order_id
-               FROM paper_orders
-               WHERE lower(COALESCE(outcome, 'open')) = 'open'
-                 AND lower(status) NOT IN
-                     ('blocked', 'error', 'failed', 'rejected')"""
-        ).fetchall()
         closed = 0
-        now = _utcnow()
-        with self._lock:
-            for (row_id, quantity, entry_id, entry_price, reference,
-                 take_profit_id, stop_id, exit_id) in rows:
-                if entry_id is not None and int(entry_id) in by_order:
-                    seen = by_order[int(entry_id)].get("price")
-                    if seen and not entry_price:
-                        entry_price = float(seen)
-                        self.conn.execute(
-                            "UPDATE paper_orders SET entry_price = ? WHERE id = ?",
-                            (entry_price, row_id),
-                        )
-                outcome = None
-                exit_price = None
-                if take_profit_id is not None and int(take_profit_id) in by_order:
-                    outcome = "take_profit"
-                    exit_price = by_order[int(take_profit_id)].get("price")
-                elif stop_id is not None and int(stop_id) in by_order:
-                    outcome = "stop_loss"
-                    exit_price = by_order[int(stop_id)].get("price")
-                elif exit_id is not None and int(exit_id) in by_order:
-                    outcome = "momentum"
-                    exit_price = by_order[int(exit_id)].get("price")
-                if outcome is None or exit_price is None:
+        legs = {"entry": "entry_order_id", "stop_loss": "stop_loss_order_id",
+                "take_profit": "take_profit_order_id", "momentum": "exit_order_id"}
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            orders = self._rows("""SELECT o.*,p.order_ref FROM paper_orders o
+                LEFT JOIN paper_propositions p ON p.id=o.proposition_id
+                WHERE lower(o.status) NOT IN ('blocked','error','failed','rejected')""")
+            touched = set()
+            for f in fills:
+                if (not f.get("exec_id") or not f.get("order_id")
+                        or f.get("client_id", 1) != 1):
                     continue
-                exit_price = float(exit_price)
-                basis = entry_price if entry_price else reference
+                try:
+                    qty, px = float(f["quantity"]), float(f["price"])
+                except (TypeError, KeyError, ValueError):
+                    continue
+                if not (0 < qty < 1e100 and 0 < px < 1e100):
+                    continue
+                matches = [
+                    (row, leg) for row in orders for leg, key in legs.items()
+                    if row[key] == f["order_id"]
+                    and (not f.get("symbol") or f["symbol"] == row["symbol"])
+                    and (not row["order_ref"] or f.get("reference") == row["order_ref"])
+                    and (not row["account_id"] or f.get("account_id") == row["account_id"])
+                    and (not row["currency"] or f.get("currency") == row["currency"])
+                    and (not f.get("side") or f["side"] in
+                         (("BUY", "BOT") if leg == "entry" else ("SELL", "SLD")))
+                ]
+                if len(matches) != 1:
+                    continue
+                row, leg = matches[0]
+                if row["outcome"] != "open" and not row["exit_filled"]:
+                    continue  # do not reclassify pre-migration settlements
+                stamp = f.get("time")
+                if isinstance(stamp, datetime):
+                    stamp = stamp.astimezone(timezone.utc).isoformat()
+                cur = self.conn.execute("""INSERT OR IGNORE INTO paper_executions
+                        VALUES (?,?,?,?,?,?,?,?,?)""",
+                        (f["exec_id"], row["id"], f["order_id"], row["symbol"],
+                         leg, qty, px, f.get("currency"), stamp))
+                if cur.rowcount:
+                    touched.add(row["id"])
+
+            for row in orders:
+                if row["id"] not in touched:
+                    continue
+                events = self._rows("""SELECT * FROM paper_executions
+                    WHERE bracket_id=? ORDER BY at_utc,rowid""", (row["id"],))
+                buys = [e for e in events if e["leg"] == "entry"]
+                sells = [e for e in events if e["leg"] != "entry"]
+
+                def average(items, total):
+                    return sum(e["price"] * e["quantity"] for e in items) / total
+
+                bought = sum(e["quantity"] for e in buys)
+                sold = sum(e["quantity"] for e in sells)
+                entry = average(buys, bought) if buys else row["entry_price"]
+                exit_px = average(sells, sold) if sells else None
+                complete = sold == row["quantity"] and (not bought or bought == sold)
                 result = None
-                if basis is not None:
-                    result = (exit_price - float(basis)) * float(quantity or 0.0)
-                self.conn.execute(
-                    """UPDATE paper_orders
-                          SET outcome = ?, exit_price = ?, result_pnl = ?,
-                              closed_at_utc = ?
-                        WHERE id = ?""",
-                    (outcome, exit_price, result, now, row_id),
-                )
-                closed += 1
-            self.conn.commit()
+                if sold and entry and (not bought or bought >= sold):
+                    result = (exit_px - entry) * sold
+                if sold > row["quantity"] or bought > row["quantity"] or (bought and sold > bought):
+                    self.conn.execute("INSERT OR IGNORE INTO paper_alerts VALUES (?,?,?)",
+                                      (_utcnow(), row["symbol"], "Execution quantity mismatch"))
+                    result = None
+                outcome = sells[-1]["leg"] if complete else "open"
+                when = (sells[-1]["at_utc"] or _utcnow()) if complete else None
+                closed += int(complete and row["outcome"] == "open")
+                self.conn.execute("""UPDATE paper_orders SET entry_filled=?,exit_filled=?,
+                    entry_price=?,exit_price=?,result_pnl=?,outcome=?,closed_at_utc=?,
+                    currency=COALESCE(currency,?) WHERE id=?""",
+                    (bought, sold, entry, exit_px, result, outcome, when,
+                     events[0]["currency"], row["id"]))
         return closed

@@ -31,6 +31,7 @@ def test_ensure_connection_retries_then_succeeds(monkeypatch) -> None:
     runner._running = True
     runner._stop_event = threading.Event()
     runner._lock = threading.Lock()
+    runner._operations = threading.RLock()
     runner._last_error = None
     # Speed up backoff waits in the test.
     waits: list[float] = []
@@ -52,6 +53,7 @@ def test_ensure_connection_gives_up_after_backoff(monkeypatch) -> None:
     runner._running = True
     runner._stop_event = threading.Event()
     runner._lock = threading.Lock()
+    runner._operations = threading.RLock()
     runner._last_error = None
     runner._stop_event.wait = lambda _seconds: False  # type: ignore[method-assign]
     assert runner._ensure_connection() is False

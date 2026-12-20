@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
+from marketmind import contest
 from marketmind.backtest.daily import (
     BACKTEST_SESSIONS,
     run_folder_backtest,
@@ -13,6 +14,7 @@ from marketmind.backtest.daily import (
 )
 from marketmind.data import DataStore
 from marketmind.data.models import PriceBar
+from marketmind.live_specs import load_live_specs, parameters, selected_spec
 from marketmind.stock_specs.loader import stock_spec_from_payload
 
 
@@ -38,6 +40,45 @@ def _seed_bars(store: DataStore, symbol: str, n: int, start: datetime) -> None:
 
 def test_backtest_sessions_is_six_months() -> None:
     assert BACKTEST_SESSIONS == 126
+
+
+def test_replay_and_paper_share_targets_for_configured_files(tmp_path):
+    specs, _ = load_live_specs()
+    assert specs
+    with DataStore(tmp_path / "paper.db") as store:
+        for spec in specs:
+            _seed_bars(store, spec.ticker, 420, datetime(2023, 1, 1))
+            result = run_spec_backtest(store, spec)
+            assert result.trades, spec.ticker
+            trade = result.trades[0]
+            book = contest.load_book(store, spec.ticker)
+            signal = contest.read_symbol(
+                book, contest.rule_from_spec(spec), date.fromisoformat(trade.entry_day),
+                fixed_stop_pct=spec.fixed_stop_pct,
+                fixed_take_profit_pct=spec.fixed_take_profit_pct,
+            )
+            assert signal and signal.buy and signal.target == trade.target
+            if spec.target_r is None and spec.fixed_take_profit_pct is None:
+                assert trade.target == round(signal.price * 1.05, 2)
+            assert (trade.fees > 0) == (spec.currency == "USD")
+
+
+def test_stock_file_lookbacks_apply_to_replay_and_selected_signal(tmp_path):
+    spec = stock_spec_from_payload({
+        "ticker": "AAA", "signal": {"entry": "m12", "formation": 9, "skip": 2},
+        "exits": {"atr_period": 4, "atr_multiple": 2.0},
+    })
+    with DataStore(tmp_path / "short.db") as store:
+        _seed_bars(store, "AAA", 18, datetime(2023, 1, 1))
+        result = run_spec_backtest(store, spec, sessions=6)
+        book = contest.load_book(store, "AAA")
+        chosen = selected_spec(parameters(spec, "m12"))
+        rule = contest.rule_from_spec(chosen)
+        signal = contest.read_symbol(book, rule, date(2023, 1, 13))
+        assert result.trades and signal and signal.buy
+        assert result.trades[0].target == signal.target
+        alternate = selected_spec(parameters(spec, "m6"))
+        assert contest.rule_from_spec(alternate).momentum_window == (126, 21)
 
 
 def test_missing_bars_skips_cleanly(tmp_path) -> None:

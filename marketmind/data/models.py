@@ -7,8 +7,7 @@ ingestion, enrichment, and screening components.
 
 from __future__ import annotations
 
-from datetime import datetime, date, timezone
-from decimal import Decimal
+from datetime import datetime, timezone
 from typing import Optional, List
 from pydantic import BaseModel, Field, ConfigDict
 
@@ -131,6 +130,17 @@ class AccountSnapshot(BaseModel):
     accrued_cash: float = Field(0.0, description="Accrued interest/dividends on idle cash")
     currency: str = Field("USD", description="Account base currency reported by IBKR")
     source: str = Field("IBKR", description="Data source")
+
+
+    # Units of account currency per unit of contract currency.
+    exchange_rates: dict[str, float] = Field(default_factory=dict)
+
+    def rate(self, currency: str) -> Optional[float]:
+        import math
+        if currency == self.currency:
+            return 1.0
+        value = self.exchange_rates.get(currency)
+        return value if value and 0 < value < 1e8 and math.isfinite(value) else None
 
 
 class PositionRecord(BaseModel):

@@ -7,9 +7,6 @@ Default is dry-run (counts + proposed TP levels, no IB orders).
     python scripts/repair_missing_take_profits.py
     python scripts/repair_missing_take_profits.py --apply
 
-Also backfills MKT placeholder entry_price=0 → reference_price so the
-stopped Open positions table shows non-zero avg cost / value.
-
 Requires the algo stopped (client id 1 free) when using --apply.
 """
 
@@ -51,8 +48,6 @@ def main() -> int:
 
     store = DataStore(args.db_path)
     journal = PaperJournal(store)
-    backfilled = journal.backfill_zero_entry_prices()
-    print(f"Backfilled entry_price from reference on {backfilled} open row(s).")
 
     dry_run = not args.apply
     adapter = None
@@ -65,7 +60,12 @@ def main() -> int:
                 f"Connecting to {config.IBKR_HOST}:{config.IBKR_PORT} "
                 f"(client id {config.IBKR_CLIENT_ID})…"
             )
-            adapter.connect()
+            info = adapter.connect()
+            baseline = journal.baseline()
+            if not baseline or baseline.account_id != info.account:
+                raise RuntimeError("Cannot repair orders for a different account")
+            from marketmind.live_specs import load_live_specs
+            adapter.listings.load_specs(load_live_specs()[0])
         result = repair_missing_take_profits(
             journal, adapter, dry_run=dry_run,
         )

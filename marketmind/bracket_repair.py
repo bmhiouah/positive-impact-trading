@@ -36,7 +36,7 @@ def positions_missing_take_profit(journal) -> List[Dict[str, Any]]:
     """Open journal brackets with no take-profit order id or price."""
     return [
         trade for trade in journal.open_trades()
-        if float(trade.get("quantity") or 0.0) > 0 and not has_take_profit(trade)
+        if float(trade.get("remaining") or 0.0) > 0 and not has_take_profit(trade)
     ]
 
 
@@ -49,7 +49,7 @@ def basis_price(trade: Dict[str, Any]) -> Optional[float]:
 
 
 def default_take_profit_price(trade: Dict[str, Any]) -> Optional[float]:
-    """Same default as LiveTradingRunner._ensure_target (+DEFAULT_TAKE_PROFIT_PCT)."""
+    """Same default target as the paper bracket."""
     basis = basis_price(trade)
     if basis is None:
         return None
@@ -64,7 +64,7 @@ def audit_missing_take_profits(journal) -> List[Dict[str, Any]]:
         rows.append({
             "id": trade.get("id"),
             "symbol": trade["symbol"],
-            "quantity": float(trade.get("quantity") or 0.0),
+            "quantity": float(trade.get("remaining") or 0.0),
             "basis_price": basis_price(trade),
             "proposed_take_profit": target,
             "stop_loss_order_id": trade.get("stop_loss_order_id"),
@@ -84,8 +84,7 @@ def repair_missing_take_profits(
     """Audit (and optionally place) missing take-profit sells.
 
     Returns counts plus per-symbol results. When ``dry_run`` is True, no IB
-    orders are sent and the journal is left unchanged (aside from an optional
-    caller-driven entry_price backfill outside this function).
+    orders are sent and no journal entries are changed.
     """
     plan = audit_missing_take_profits(journal)
     results: List[Dict[str, Any]] = []

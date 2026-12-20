@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional
 
 import numpy as np
 
@@ -31,7 +31,6 @@ logger = logging.getLogger(__name__)
 # ~6 months of US equity sessions. Signal lookback still needs earlier bars
 # in the store (e.g. m12 needs ~252 sessions before the window starts).
 BACKTEST_SESSIONS = config.BACKTEST_SESSIONS
-_STATE_ENTRIES = contest.STATE_ENTRIES
 
 
 @dataclass(frozen=True)
@@ -95,171 +94,144 @@ def _blank(spec: StockSpec, reason: str) -> BacktestResult:
     )
 
 
-def _exit_levels(
-    entry_px: float,
-    atr_value: float,
-    spec: StockSpec,
-) -> tuple[float, Optional[float], float]:
-    """Initial stop, optional target, and risk distance in price units."""
-    if spec.fixed_stop_pct is not None:
-        stop = round(entry_px * (1.0 - spec.fixed_stop_pct), 2)
-    else:
-        stop = round(entry_px - spec.atr_multiple * atr_value, 2)
+@dataclass(frozen=True)
+class SignalSeries:
+    spec: StockSpec
+    rule: contest.Rule
+    signal: np.ndarray
+    known: np.ndarray
+    atr: np.ndarray
 
-    target: Optional[float] = None
-    if spec.fixed_take_profit_pct is not None:
-        target = round(entry_px * (1.0 + spec.fixed_take_profit_pct), 2)
-    elif spec.target_r is not None:
-        risk = entry_px - stop
-        if risk > 0:
-            target = round(entry_px + spec.target_r * risk, 2)
-
-    risk = entry_px - stop
-    return stop, target, risk
+    @classmethod
+    def prepare(cls, book, spec, atr=None):
+        rule = contest.rule_from_spec(spec)
+        signal, known = contest._signal_arrays(
+            book["high"], book["low"], book["close"], book["volume"], rule)
+        if atr is None:
+            atr = contest._atr_array(book["high"], book["low"], book["close"], spec.atr_period)
+        return cls(spec, rule, signal, known, atr)
 
 
-def _simulate_fee_aware(
-    open_: np.ndarray,
-    high: np.ndarray,
-    low: np.ndarray,
-    close: np.ndarray,
-    atr: np.ndarray,
-    signal: np.ndarray,
-    known: np.ndarray,
-    dates: Sequence[str],
-    spec: StockSpec,
-    *,
-    start_index: int,
-    equity: float,
-    schedule: IbkrProFixed,
-) -> List[BacktestTrade]:
-    """Trade one name inside ``[start_index, n)`` with IBKR Fixed costs.
+@dataclass
+class _Holding:
+    series: SignalSeries
+    entry_i: int
+    price: float
+    shares: int
+    stop: float
+    target: float
+    peak: float
+    buy_fee: float
 
-    Signals may use bars before ``start_index`` (already in the arrays).
-    Entries only arm when the signal bar index is ``>= start_index - 1`` so
-    the fill (next open) lands inside the six-month window.
+
+class DailyPortfolio:
+    """One cash balance and at most one long. A new selection only changes entries.
+
+    Each step sees yesterday's signal, attempts a DAY entry at today's open,
+    checks the protective orders, then updates the stop for the next bar.
     """
-    trades: List[BacktestTrade] = []
-    state = spec.entry in _STATE_ENTRIES
-    in_pos = False
-    cooled = False
-    pending_enter = False
-    pending_reason: Optional[str] = None
-    signal_atr = 0.0
-    entry_i = 0
-    entry_px = stop = risk = peak = 0.0
-    shares = 0
-    target: Optional[float] = None
-    trail = spec.target_r is None and spec.fixed_take_profit_pct is None
-    n = len(close)
-    cash = float(equity)
 
-    def finish(index: int, price: float, reason: str) -> None:
-        nonlocal in_pos, cooled, pending_reason, target, cash, shares
-        fee_in = buy_fees(shares, entry_px, schedule)
-        fee_out = sell_fees(shares, price, schedule)
-        fees = fee_in + fee_out
-        gross = (price - entry_px) * shares
-        net = gross - fees
-        trades.append(
-            BacktestTrade(
-                entry_day=str(dates[entry_i])[:10],
-                exit_day=str(dates[index])[:10],
-                shares=shares,
-                entry_price=float(entry_px),
-                exit_price=float(price),
-                stop=float(stop),
-                target=None if target is None else float(target),
-                gross_pnl=float(gross),
-                fees=float(fees),
-                net_pnl=float(net),
-                reason=reason,
-            )
+    def __init__(self, book, equity, schedule=DEFAULT_IBKR_PRO_FIXED, local_fee=0.0):
+        self.book = book
+        self.cash = float(equity)
+        self.equity = self.cash
+        self.schedule = schedule
+        self.local_fee = local_fee
+        self.fees = 0.0
+        self.holding: Optional[_Holding] = None
+        self.trades: list[BacktestTrade] = []
+        self._stopped_at: Optional[int] = None
+
+    @property
+    def entries(self):
+        return len(self.trades) + int(self.holding is not None)
+
+    def _enter(self, i: int, series: SignalSeries):
+        j = i - 1
+        if j < 0 or not (series.known[j] and series.signal[j] and series.atr[j] > 0):
+            return
+        spec = series.spec
+        if spec.entry in contest.STATE_ENTRIES and self.trades:
+            # Same rising-edge and stop reset as contest.allow_entry, including
+            # when the operator would select a different rule after a stop.
+            if j and series.signal[j - 1]:
+                return
+            if self._stopped_at is not None:
+                span = slice(self._stopped_at, j + 1)
+                if not (series.known[span] & ~series.signal[span]).any():
+                    return
+        previous = float(self.book["close"][j])
+        limit = round(previous, 2)
+        stop, target = contest.exit_levels(previous, float(series.atr[j]), series.rule,
+                                           spec.fixed_stop_pct, spec.fixed_take_profit_pct)
+        price = float(self.book["open"][i])
+        if not 0 < stop < price <= limit < target:
+            return
+        qty = momentum.share_quantity(self.cash, limit, stop, cash=self.cash)
+        fee = buy_fees(qty, price, self.schedule) if spec.currency == "USD" else self.local_fee
+        if qty <= 0 or price * qty + fee > self.cash:
+            return
+        self.cash -= price * qty + fee
+        self.fees += fee
+        self.holding = _Holding(series, i, price, qty, stop, target, 0.0, fee)
+
+    def _trade(self, i, price, reason, fee_out):
+        h = self.holding
+        gross = (price - h.price) * h.shares
+        fees = h.buy_fee + fee_out
+        return BacktestTrade(
+            entry_day=str(self.book["dates"][h.entry_i])[:10],
+            exit_day=str(self.book["dates"][i])[:10], shares=h.shares,
+            entry_price=h.price, exit_price=price, stop=h.stop, target=h.target,
+            gross_pnl=gross, fees=fees, net_pnl=gross - fees, reason=reason,
         )
-        cash += price * shares - fee_out
-        in_pos = False
-        pending_reason = None
-        target = None
-        shares = 0
-        cooled = reason == "stop" and state
 
-    for index in range(n):
-        if pending_enter and not in_pos:
-            px = float(open_[index])
-            stop_px, tgt, risk_px = _exit_levels(px, signal_atr, spec)
-            qty = momentum.share_quantity(cash, px, stop_px)
-            fee_in = buy_fees(qty, px, schedule) if qty > 0 else 0.0
-            if (
-                index >= start_index
-                and qty > 0
-                and risk_px > 0
-                and stop_px > 0
-                and stop_px < px
-                and cash >= px * qty + fee_in
-            ):
-                in_pos = True
-                entry_i = index
-                entry_px = px
-                risk = risk_px
-                stop = stop_px
-                peak = px
-                target = tgt
-                shares = qty
-                cash -= px * qty + fee_in
-            pending_enter = False
-
-        if in_pos:
-            bar_open = float(open_[index])
-            bar_high = float(high[index])
-            bar_low = float(low[index])
-            if index == entry_i:
-                if bar_low <= stop:
-                    finish(index, stop, "stop")
-                elif target is not None and bar_high >= target:
-                    finish(index, target, "target")
-            elif bar_open <= stop:
-                finish(index, bar_open, "stop")
-            elif target is not None and bar_open >= target:
-                finish(index, bar_open, "target")
-            elif bar_low <= stop:
-                finish(index, stop, "stop")
-            elif target is not None and bar_high >= target:
-                finish(index, target, "target")
-            elif pending_reason:
-                finish(index, bar_open, pending_reason)
-
-        if in_pos:
-            peak = max(peak, float(close[index]))
-            if trail and atr[index] > 0:
-                if spec.fixed_stop_pct is not None:
-                    trailed = round(peak * (1.0 - spec.fixed_stop_pct), 2)
-                else:
-                    trailed = round(peak - spec.atr_multiple * float(atr[index]), 2)
-                if trailed > stop:
-                    stop = trailed
-            if state and known[index] and not signal[index]:
-                pending_reason = "signal"
-            elif spec.max_hold and (index - entry_i) >= spec.max_hold:
-                pending_reason = "time"
+    def _manage(self, i: int, close: float):
+        h = self.holding
+        series = h.series
+        spec = series.spec
+        opening = float(self.book["open"][i])
+        # A gap through an exit fills at the open. When both levels are
+        # touched intraday the daily bar cannot settle the order, so stop first.
+        if opening <= h.stop:
+            price, reason = opening, "stop"
+        elif opening >= h.target:
+            price, reason = opening, "target"
+        elif self.book["low"][i] <= h.stop:
+            price, reason = h.stop, "stop"
+        elif self.book["high"][i] >= h.target:
+            price, reason = h.target, "target"
         else:
-            if cooled and state and known[index] and not signal[index]:
-                cooled = False
-            # Arm only when the next open (fill) can land in the window.
-            can_buy = bool(
-                known[index]
-                and signal[index]
-                and not cooled
-                and atr[index] > 0
-                and index + 1 < n
-                and index + 1 >= start_index
-            )
-            pending_enter = can_buy
-            if can_buy:
-                signal_atr = float(atr[index])
+            h.peak = max(h.peak, close)
+            review = ((spec.entry in contest.STATE_ENTRIES and series.known[i] and not series.signal[i])
+                      or (spec.max_hold and i - h.entry_i >= spec.max_hold))
+            if not review and spec.target_r is None and spec.fixed_take_profit_pct is None and series.atr[i] > 0:
+                trail = (h.peak * (1 - spec.fixed_stop_pct) if spec.fixed_stop_pct is not None
+                         else h.peak - spec.atr_multiple * float(series.atr[i]))
+                if h.stop < round(trail, 2) < close:
+                    h.stop = round(trail, 2)
+            return
+        fee = sell_fees(h.shares, price, self.schedule) if spec.currency == "USD" else self.local_fee
+        self.cash += price * h.shares - fee
+        self.fees += fee
+        self.trades.append(self._trade(i, price, reason, fee))
+        self._stopped_at = i if reason == "stop" else None
+        self.holding = None
 
-    if in_pos:
-        finish(n - 1, float(close[-1]), "mark")
-    return trades
+    def step(self, i: int, selected: Optional[SignalSeries]) -> float:
+        if self.holding is None and selected is not None:
+            self._enter(i, selected)
+        close = float(self.book["close"][i])
+        if self.holding:
+            self._manage(i, close)
+        self.equity = self.cash + (self.holding.shares * close if self.holding else 0.0)
+        return self.equity
+
+    def marked_trades(self, i: int) -> list[BacktestTrade]:
+        """Report an open position at the close without a sale or exit commission."""
+        if not self.holding:
+            return list(self.trades)
+        return [*self.trades, self._trade(i, float(self.book["close"][i]), "mark", 0.0)]
 
 
 def run_spec_backtest(
@@ -278,6 +250,9 @@ def run_spec_backtest(
     if book is None:
         return _blank(spec, "no price_bars in local store")
 
+    # Use the same completed-bar cutoff as live signals.
+    end = momentum.completed_index(book["dates"], momentum.session_day()) + 1
+    book = {k: v[:end] for k, v in book.items()}
     n = len(book["close"])
     if n < sessions + 2:
         return _blank(
@@ -286,33 +261,18 @@ def run_spec_backtest(
         )
 
     start_index = n - sessions
-    atr = contest._atr_array(book["high"], book["low"], book["close"])
-    signal, known = contest._signal_arrays(
-        book["high"], book["low"], book["close"], book["volume"], spec.entry
-    )
-
-    # Warm-up: entry rules that need history before the window.
-    if not known[start_index:].any():
+    series = SignalSeries.prepare(book, spec)
+    if not series.known[start_index:].any():
         return _blank(
             spec,
             f"signal '{spec.entry}' never becomes known inside the window "
             f"(need more history before the last {sessions} bars)",
         )
 
-    trades = _simulate_fee_aware(
-        book["open"],
-        book["high"],
-        book["low"],
-        book["close"],
-        atr,
-        signal,
-        known,
-        book["dates"],
-        spec,
-        start_index=start_index,
-        equity=equity,
-        schedule=schedule,
-    )
+    portfolio = DailyPortfolio(book, equity, schedule)
+    for i in range(start_index, n):
+        portfolio.step(i, series)
+    trades = portfolio.marked_trades(n - 1)
     gross = sum(t.gross_pnl for t in trades)
     fees = sum(t.fees for t in trades)
     return BacktestResult(

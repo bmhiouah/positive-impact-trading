@@ -23,7 +23,7 @@ def load_live_specs(
     """Load enabled stock specs; empty list when the folder is missing."""
     root = Path(directory) if directory is not None else default_stocks_dir()
     if not root.is_dir():
-        logger.warning("Stock specs folder missing at %s — using instruments table",
+        logger.warning("Stock specs folder missing at %s — new entries disabled",
                        root)
         return [], {}
     try:
@@ -63,3 +63,49 @@ def rule_and_exits(
         spec.fixed_stop_pct,
         spec.fixed_take_profit_pct,
     )
+
+
+def parameters(spec: StockSpec, entry: str) -> str:
+    """Bind a human decision to the file, chosen rule and execution policy."""
+    import json
+    from dataclasses import asdict
+    from marketmind import config
+
+    data = asdict(spec)
+    data.pop("source_path")
+    return json.dumps({
+        "version": 1, "file": data, "entry": entry,
+        "default_tp": config.DEFAULT_TAKE_PROFIT_PCT,
+        "risk": config.RISK_FRACTION, "cap": config.MAX_POSITION_FRACTION,
+        "order": "DAY limit at signal close + GTC exits",
+    }, sort_keys=True, allow_nan=False)
+
+
+def variant(spec: StockSpec, entry: str) -> StockSpec:
+    """An alternative entry has its own lookback. Keep the stock's exit policy."""
+    from dataclasses import replace
+    return spec if spec.entry == entry else replace(spec, entry=entry, formation=None, skip=None)
+
+
+def selected_spec(payload: str) -> StockSpec:
+    import json
+    data = json.loads(payload)
+    return variant(StockSpec(**data["file"]), data["entry"])
+
+
+def authorized(spec: StockSpec, decision: dict | None) -> StockSpec | None:
+    if not decision or decision["decision"] != "active" or not spec.enabled:
+        return None
+    chosen = selected_spec(decision["parameters"])
+    if chosen.entry not in contest.ENTRIES or parameters(spec, chosen.entry) != decision["parameters"]:
+        return None
+    return chosen
+
+
+def latest_bar(day, session) -> bool:
+    """Fail closed across missed weekday bars, including holiday gaps."""
+    from datetime import timedelta
+    previous = session - timedelta(days=1)
+    while previous.weekday() > 4:
+        previous -= timedelta(days=1)
+    return session.weekday() < 5 and day == previous

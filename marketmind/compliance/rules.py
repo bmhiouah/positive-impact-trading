@@ -103,6 +103,7 @@ class OrderIntent:
     is_spot_metal: bool = False
     stop_price: Optional[float] = None
     target_price: Optional[float] = None
+    order_ref: str = ""
 
 
 @dataclass(frozen=True)

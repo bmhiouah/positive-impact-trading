@@ -1,18 +1,8 @@
-"""A small contest that may replace the live rule.
+"""Research rankings and the rule evaluator shared by replay and paper.
 
-The grid is deliberately short: six entries, four stop distances, a trailing
-stop or a fixed target, and an optional time limit. Each candidate is traded
-on daily bars using only information known at the time. The favorite is chosen
-on an earlier block of history. It replaces the live rule only when a later
-block, which the choice never saw, still made more money than the rule that
-is already running.
-
-Money is measured in R: the result of a trade divided by the distance from
-the entry to the initial stop. One R is the amount the stop would lose.
-Costs of five basis points per side are taken out before the score.
-
-Nothing here talks to the broker. The runner reads ``live_rule`` and sends
-whatever that says.
+The older grid scores in units of initial risk. Its cached favorite is for
+research only. The cockpit compares stock files with the daily fee model.
+Only a recorded human decision can authorize a rule for paper proposals.
 """
 
 from __future__ import annotations
@@ -55,12 +45,24 @@ _HISTORY_LIMIT = 1600
 
 @dataclass(frozen=True)
 class Rule:
-    """One candidate the contest is allowed to send."""
+    """A replayable candidate with explicit lookbacks."""
 
     entry: str
     atr_multiple: float
     target_r: Optional[float] = None
     max_hold: Optional[int] = None
+
+    atr_period: int = config.ATR_PERIOD
+    formation: Optional[int] = None
+    skip: Optional[int] = None
+
+    @property
+    def momentum_window(self):
+        default = {"m12": 252, "m6": 126, "m3": 63}.get(self.entry)
+        if default is None:
+            return None
+        return (default if self.formation is None else self.formation,
+                config.MOMENTUM_SKIP if self.skip is None else self.skip)
 
     def key(self) -> str:
         target = "trail" if self.target_r is None else f"t{self.target_r:g}"
@@ -71,15 +73,22 @@ class Rule:
 INCUMBENT = Rule("m12", config.ATR_MULTIPLE, None, None)
 
 
-def describe(rule: Rule) -> str:
+def describe(rule: Rule, fixed_stop_pct=None, fixed_take_profit_pct=None) -> str:
     """One line a person can read on the Strategies page."""
     name = ENTRY_NAMES.get(rule.entry, rule.entry)
-    stop = f"{rule.atr_multiple:g}× the 20-day range"
-    if rule.target_r is None:
-        exit_ = "stop trails, no target"
+    if rule.momentum_window and (rule.formation is not None or rule.skip is not None):
+        formation, skip = rule.momentum_window
+        name = f"Momentum · {formation} to {skip} sessions ago"
+    stop = f"{rule.atr_multiple:g}× the {rule.atr_period}-day range"
+    if fixed_stop_pct:
+        stop = f"{fixed_stop_pct:.1%} stop"
+    if fixed_take_profit_pct:
+        exit_ = f"target +{fixed_take_profit_pct:.1%}, static stop"
+    elif rule.target_r is None:
+        exit_ = f"trailing stop, target +{config.DEFAULT_TAKE_PROFIT_PCT:.0%}"
     else:
         exit_ = f"target at {rule.target_r:g}× the risk, stop stays put"
-    hold = (f", close after {rule.max_hold} sessions"
+    hold = (f", exit alert after {rule.max_hold} sessions"
             if rule.max_hold else "")
     return f"{name} · {stop} · {exit_}{hold}"
 
@@ -158,6 +167,8 @@ def rule_from_dict(payload: Dict[str, object]) -> Rule:
         atr_multiple=float(payload["atr_multiple"]),
         target_r=None if target is None else float(target),
         max_hold=None if hold is None else int(hold),
+        atr_period=int(payload.get("atr_period", config.ATR_PERIOD)),
+        formation=payload.get("formation"), skip=payload.get("skip"),
     )
 
 
@@ -176,11 +187,15 @@ def _rsi(close: np.ndarray, index: int, period: int = 14) -> Optional[float]:
     return float(100.0 - 100.0 / (1.0 + gains / losses))
 
 
-def signal_at(high, low, close, volume, index: int, entry: str) -> Optional[bool]:
+def signal_at(high, low, close, volume, index: int, entry: str | Rule) -> Optional[bool]:
     """Whether ``entry`` says buy at the close of ``index``."""
-    if entry in {"m12", "m6", "m3"}:
-        formation = {"m12": 252, "m6": 126, "m3": 63}[entry]
-        reading = momentum.return_12_1(close, index, formation=formation, skip=21)
+    rule = entry if isinstance(entry, Rule) else Rule(entry, config.ATR_MULTIPLE)
+    entry = rule.entry
+    if window := rule.momentum_window:
+        formation, skip = window
+        if not 0 <= skip < formation:
+            return None
+        reading = momentum.return_12_1(close, index, formation=formation, skip=skip)
         if reading is None:
             return None
         return bool(reading > 0)
@@ -210,7 +225,7 @@ def signal_at(high, low, close, volume, index: int, entry: str) -> Optional[bool
     raise ValueError(f"unknown entry {entry!r}")
 
 
-def _signal_arrays(high, low, close, volume, entry: str) -> Tuple[np.ndarray, np.ndarray]:
+def _signal_arrays(high, low, close, volume, entry: str | Rule) -> Tuple[np.ndarray, np.ndarray]:
     n = len(close)
     signal = np.zeros(n, dtype=bool)
     known = np.zeros(n, dtype=bool)
@@ -223,10 +238,10 @@ def _signal_arrays(high, low, close, volume, entry: str) -> Tuple[np.ndarray, np
     return signal, known
 
 
-def _atr_array(high, low, close) -> np.ndarray:
+def _atr_array(high, low, close, period=config.ATR_PERIOD) -> np.ndarray:
     out = np.zeros(len(close))
     for index in range(len(close)):
-        value = momentum.atr_at(high, low, close, index)
+        value = momentum.atr_at(high, low, close, index, period=period)
         if value is not None:
             out[index] = value
     return out
@@ -287,7 +302,7 @@ def simulate(open_: np.ndarray, high: np.ndarray, low: np.ndarray,
                 stop = level
                 peak = px
                 target = (px + rule.target_r * distance
-                          if rule.target_r is not None else None)
+                          if rule.target_r is not None else round(px * (1 + config.DEFAULT_TAKE_PROFIT_PCT), 2))
             pending_enter = False
 
         if in_pos:
@@ -464,14 +479,15 @@ def fingerprint(store, symbols: Sequence[str]) -> str:
     return f"{row[0]}:{row[1]}"
 
 
-def load_book(store, symbol: str) -> Optional[dict]:
-    """Daily bars, oldest first, including the open and the volume."""
+def load_book(store, symbol: str, *, before: date | None = None,
+              limit: int = _HISTORY_LIMIT) -> Optional[dict]:
+    """Daily bars, oldest first. Apply a research cutoff before any row limit."""
     rows = store.conn.execute(
         """SELECT timestamp, open, high, low, close, volume
            FROM price_bars
-           WHERE symbol = ? AND bar_size = ?
+           WHERE symbol = ? AND bar_size = ? AND timestamp < ?
            ORDER BY timestamp DESC LIMIT ?""",
-        (symbol, config.HISTORY_BAR_SIZE, _HISTORY_LIMIT),
+        (symbol, config.HISTORY_BAR_SIZE, before.isoformat() if before else "9999-12-31", limit),
     ).fetchall()
     if len(rows) < 2:
         return None
@@ -626,7 +642,20 @@ def rule_from_spec(spec) -> Rule:
         atr_multiple=float(spec.atr_multiple),
         target_r=None if spec.target_r is None else float(spec.target_r),
         max_hold=None if spec.max_hold is None else int(spec.max_hold),
+        atr_period=spec.atr_period, formation=spec.formation, skip=spec.skip,
     )
+
+
+def exit_levels(price, atr_value, rule, fixed_stop_pct=None, fixed_take_profit_pct=None):
+    distance = price * fixed_stop_pct if fixed_stop_pct else rule.atr_multiple * atr_value
+    stop = round(price - distance, 2)
+    if fixed_take_profit_pct:
+        gain = price * fixed_take_profit_pct
+    elif rule.target_r is not None:
+        gain = rule.target_r * (price - stop)
+    else:
+        gain = price * config.DEFAULT_TAKE_PROFIT_PCT
+    return stop, round(price + gain, 2)
 
 
 def read_symbol(
@@ -646,32 +675,21 @@ def read_symbol(
     index = momentum.completed_index(book["dates"], session)
     if index < 0:
         return None
-    verdict = signal_at(*_book_arrays(book), index, rule.entry)
-    atr_value = momentum.atr_at(book["high"], book["low"], close, index)
+    verdict = signal_at(*_book_arrays(book), index, rule)
+    atr_value = momentum.atr_at(book["high"], book["low"], close, index, period=rule.atr_period)
     if verdict is None or atr_value is None or atr_value <= 0:
         return None
     price = float(close[index])
-    distance = rule.atr_multiple * atr_value
-    if fixed_stop_pct is not None and fixed_stop_pct > 0:
-        stop = round(price * (1.0 - fixed_stop_pct), 2)
-    else:
-        stop = round(price - distance, 2)
-    if stop <= 0 or stop >= price:
+    stop, target = exit_levels(price, atr_value, rule, fixed_stop_pct, fixed_take_profit_pct)
+    if not 0 < stop < price < target:
         return None
-    if fixed_take_profit_pct is not None and fixed_take_profit_pct > 0:
-        target = round(price * (1.0 + fixed_take_profit_pct), 2)
-    elif rule.target_r is not None:
-        risk = price - stop
-        target = round(price + rule.target_r * risk, 2) if risk > 0 else None
-    else:
-        target = None
     day = momentum.as_date(book["dates"][index])
     if day is None:
         return None
     return LiveRead(
         symbol="", buy=bool(verdict), price=price, stop=stop, target=target,
         day=day, index=index,
-        rationale=f"{describe(rule)} · close {price:.2f} on {day.isoformat()}",
+        rationale=f"{describe(rule, fixed_stop_pct, fixed_take_profit_pct)} · close {price:.2f} on {day.isoformat()}",
     )
 
 
@@ -692,11 +710,11 @@ def allow_entry(book: dict, rule: Rule, now_index: int,
     on yesterday. Otherwise a name that was already in an ``m12`` uptrend when
     paper trading began would wait months for an off→on flip and never trade.
     """
-    verdict = signal_at(*_book_arrays(book), now_index, rule.entry)
+    verdict = signal_at(*_book_arrays(book), now_index, rule)
     if not verdict:
         return False
     if rule.entry in STATE_ENTRIES and now_index > 0:
-        prior = signal_at(*_book_arrays(book), now_index - 1, rule.entry)
+        prior = signal_at(*_book_arrays(book), now_index - 1, rule)
         if prior is True and not cold_start:
             return False
     if last_outcome != "stop_loss" or rule.entry not in STATE_ENTRIES:
@@ -704,7 +722,7 @@ def allow_entry(book: dict, rule: Rule, now_index: int,
     if exit_index is None:
         return False
     for index in range(exit_index, now_index + 1):
-        later = signal_at(*_book_arrays(book), index, rule.entry)
+        later = signal_at(*_book_arrays(book), index, rule)
         if later is False:
             return True
     return False
@@ -735,12 +753,12 @@ def manage(
             break
     if start is None or start > index:
         return parked
-    verdict = signal_at(*_book_arrays(book), index, rule.entry)
+    verdict = signal_at(*_book_arrays(book), index, rule)
     if rule.entry in STATE_ENTRIES and verdict is False:
         return momentum.HoldAction(kind="exit", reason="signal", stop=round(floor, 2))
     if rule.max_hold and (index - start) >= rule.max_hold:
         return momentum.HoldAction(kind="exit", reason="time", stop=round(floor, 2))
-    atr_value = momentum.atr_at(book["high"], book["low"], close, index)
+    atr_value = momentum.atr_at(book["high"], book["low"], close, index, period=rule.atr_period)
     if atr_value is None or atr_value <= 0:
         return parked
     price = float(close[index])

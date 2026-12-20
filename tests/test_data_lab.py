@@ -121,6 +121,7 @@ def test_sync_ingests_idempotently_and_reports_per_symbol(lab) -> None:
     assert first["bars"] == 260 * len(symbols)
 
     second = market.sync(FakeAdapter(), symbols=symbols)
+    assert second["ok"] == len(symbols)
     assert market.summary()["bars"] == 260 * len(symbols), \
         "bars must upsert, never duplicate"
 
@@ -289,7 +290,7 @@ def _snap(net: float, *, gross: float = 0.0, realized: float = 0.0,
           unrealized: float = 0.0, accrued: float = 0.0,
           currency: str = "EUR") -> AccountSnapshot:
     return AccountSnapshot(
-        account_id="DUR251791", net_liquidation=net,
+        account_id="DU_TEST", net_liquidation=net,
         gross_position_value=gross, realized_pnl=realized,
         unrealized_pnl=unrealized, accrued_cash=accrued, currency=currency,
     )
@@ -297,16 +298,16 @@ def _snap(net: float, *, gross: float = 0.0, realized: float = 0.0,
 
 def test_pnl_breakdown_separates_interest_from_trading(store) -> None:
     journal = PaperJournal(store)
-    journal.ensure_baseline(_snap(1_001_470.70, accrued=164.90))
-    current = _snap(1_001_527.15, accrued=221.35)
+    journal.ensure_baseline(_snap(100_020.50, accrued=20.50))
+    current = _snap(100_030.75, accrued=30.75)
     journal.record(current)
     pnl = journal.pnl_breakdown(current)
 
     assert pnl.currency == "EUR"
-    assert pnl.total_change == pytest.approx(56.45)
+    assert pnl.total_change == pytest.approx(10.25)
     assert pnl.trading_pnl == pytest.approx(0.0, abs=1e-6)
-    assert pnl.interest_and_other == pytest.approx(56.45)
-    assert pnl.accrued_cash == pytest.approx(221.35)
+    assert pnl.interest_and_other == pytest.approx(10.25)
+    assert pnl.accrued_cash == pytest.approx(30.75)
     assert pnl.trades_count == 0
     assert pnl.has_trading_activity is False
 
@@ -363,7 +364,7 @@ def test_legacy_database_is_migrated_with_new_columns(tmp_path) -> None:
 
 
 def test_legacy_daily_rows_backfill_interest_instead_of_showing_zero(tmp_path) -> None:
-    """The $56.45 case: an old row must not make the chart claim 'no interest'."""
+    """The $10.25 case: an old row must not make the chart claim 'no interest'."""
     import sqlite3
 
     path = tmp_path / "legacy_with_rows.db"
@@ -384,11 +385,11 @@ def test_legacy_daily_rows_backfill_interest_instead_of_showing_zero(tmp_path) -
             updated_at_utc TEXT NOT NULL
         );
         INSERT INTO paper_baseline VALUES
-            (1, '2026-11-05T00:00:00', 'DUR251791', 1001470.70, 1001470.70, 0, 'IBKR');
+            (1, '2026-11-05T00:00:00', 'DU_TEST', 100020.50, 100020.50, 0, 'IBKR');
         INSERT INTO paper_daily VALUES
-            ('2026-11-05', 1001470.70, 1001470.70, 0, 0, 0, '2026-11-05T23:57:00');
+            ('2026-11-05', 100020.50, 100020.50, 0, 0, 0, '2026-11-05T23:57:00');
         INSERT INTO paper_daily VALUES
-            ('2026-11-06', 1001527.15, 1001527.15, 0, 56.45, 0, '2026-11-06T15:31:00');
+            ('2026-11-06', 100030.75, 100030.75, 0, 10.25, 0, '2026-11-06T15:31:00');
         """
     )
     conn.commit()
@@ -397,33 +398,33 @@ def test_legacy_daily_rows_backfill_interest_instead_of_showing_zero(tmp_path) -
     journal = PaperJournal(DataStore(path))
     rows = {row["date_utc"]: row for row in journal.daily_history()}
     assert rows["2026-11-05"]["interest_pnl"] == 0.0
-    assert rows["2026-11-06"]["interest_pnl"] == pytest.approx(56.45)
-    assert journal.pnl_breakdown().interest_and_other == pytest.approx(56.45)
+    assert rows["2026-11-06"]["interest_pnl"] == pytest.approx(10.25)
+    assert journal.pnl_breakdown().interest_and_other == pytest.approx(10.25)
     assert journal.pnl_breakdown().trading_pnl == 0.0
 
     # Migration is idempotent across restarts and must not reclassify new rows.
-    # 1,001,600.00 - 1,001,470.70 = 129.30 total; 72.85 trading => 56.45 interest.
+    # 50.00 less the initial 20.50 gives 29.50, including 19.25 of trading.
     again = PaperJournal(DataStore(path))
-    again.record(_snap(1_001_600.0, gross=100.0, realized=72.85,
-                       unrealized=0.0, accrued=56.45))
-    assert again.latest()["interest_pnl"] == pytest.approx(56.45)
-    assert again.latest()["trading_pnl"] == pytest.approx(72.85)
+    again.record(_snap(100_050.0, gross=100.0, realized=19.25,
+                       unrealized=0.0, accrued=10.25))
+    assert again.latest()["interest_pnl"] == pytest.approx(10.25)
+    assert again.latest()["trading_pnl"] == pytest.approx(19.25)
     third = PaperJournal(DataStore(path))
-    assert third.latest()["interest_pnl"] == pytest.approx(56.45)
-    assert third.latest()["trading_pnl"] == pytest.approx(72.85)
+    assert third.latest()["interest_pnl"] == pytest.approx(10.25)
+    assert third.latest()["trading_pnl"] == pytest.approx(19.25)
 
 
 def test_legacy_baseline_currency_is_corrected_by_a_fresh_api_read(store) -> None:
     """First-MVP rows assumed USD; the account base currency is actually EUR."""
     journal = PaperJournal(store)
-    journal.ensure_baseline(_snap(1_001_470.70, currency="USD"))
+    journal.ensure_baseline(_snap(100_020.50, currency="USD"))
     assert journal.baseline().currency == "USD"
 
-    journal.ensure_baseline(_snap(1_001_527.15, currency="EUR"))
+    journal.ensure_baseline(_snap(100_030.75, currency="EUR"))
     assert journal.baseline().currency == "EUR"
-    assert journal.baseline().original_capital == pytest.approx(1_001_470.70), \
+    assert journal.baseline().original_capital == pytest.approx(100_020.50), \
         "correcting metadata must never rewrite the immutable original money"
-    assert journal.pnl_breakdown(_snap(1_001_527.15)).currency == "EUR"
+    assert journal.pnl_breakdown(_snap(100_030.75)).currency == "EUR"
 
 
 def test_runner_uses_the_compliance_whitelists() -> None:
@@ -514,16 +515,16 @@ def test_quote_with_no_usable_price_is_skipped_without_failing(lab) -> None:
 
 def test_baseline_currency_recovers_from_a_base_sentinel(store) -> None:
     journal = PaperJournal(store)
-    journal.ensure_baseline(_snap(1_001_470.70, currency="BASE"))
-    journal.record(_snap(1_001_527.15, currency="BASE"))
+    journal.ensure_baseline(_snap(100_020.50, currency="BASE"))
+    journal.record(_snap(100_030.75, currency="BASE"))
     assert journal.baseline().currency == "BASE"
 
-    journal.ensure_baseline(_snap(1_001_584.06, currency="EUR"))
+    journal.ensure_baseline(_snap(100_045.50, currency="EUR"))
     assert journal.baseline().currency == "EUR"
-    assert journal.baseline().original_capital == pytest.approx(1_001_470.70)
+    assert journal.baseline().original_capital == pytest.approx(100_020.50)
     assert all(row["currency"] == "EUR" for row in journal.daily_history()), \
         "all daily rows describe the same single account"
 
     # A later transient sentinel must not re-poison the journal.
-    journal.record(_snap(1_001_584.06, currency="BASE"))
+    journal.record(_snap(100_045.50, currency="BASE"))
     assert journal.latest()["currency"] == "EUR"

@@ -1,8 +1,4 @@
-"""Data & Universe — everything the IBKR API gave us, in one organised place.
-
-This is the scalability surface: add a ticker here and it automatically joins
-ingestion, coverage, strategies and the trading runner. No code change needed.
-"""
+"""Coverage and stored prices, independent of entry authorization."""
 
 from __future__ import annotations
 
@@ -14,7 +10,7 @@ import streamlit as st
 
 from marketmind import config
 from marketmind.cockpit import theme
-from marketmind.cockpit.state import get_market, get_state, sync_data, sync_status
+from marketmind.cockpit.state import sync_data
 
 
 def _quote_pair(quote: Dict[str, Any]) -> str:
@@ -42,6 +38,7 @@ def _coverage_table(rows: List[Dict[str, Any]]) -> pd.DataFrame:
         quote = row.get("quote") or {}
         records.append({
             "Symbol": row["symbol"],
+            "Currency": row.get("currency"),
             "Name": (row.get("name") or "")[:34],
             "Sector": row.get("sector") or "—",
             "Status": _status_pill(row["status"]),
@@ -97,13 +94,15 @@ def _volume_chart(series: List[Dict[str, Any]]) -> go.Figure:
 def _render_sync(state) -> None:
     left, right = st.columns([1, 3])
     with left:
-        if st.button("Sync from IBKR", disabled=state.algo_running,
+        if st.button("Sync from IBKR", disabled=config.gateway_blocked() or state.algo_running,
                      type="primary", width="stretch", key="sync_ibkr"):
             with st.spinner("One connection: contracts → daily bars → quotes…"):
                 sync_data()
             st.rerun()
     with right:
-        if state.sync_error:
+        if config.AUDIT_MODE:
+            st.caption("Audit mode uses only the copied price history.")
+        elif state.sync_error:
             st.error(state.sync_error)
         elif state.algo_running:
             st.caption(
@@ -128,7 +127,7 @@ def _render_sync(state) -> None:
 def _render_universe(market) -> None:
     universe = market.universe
     rows = universe.all_rows()
-    theme.section("Universe", f"{len(rows)} tickers · adding one needs no code change")
+    theme.section("Universe", f"{len(rows)} instruments · historical coverage")
     left, right = st.columns([2, 3])
 
     with left:
@@ -137,14 +136,16 @@ def _render_universe(market) -> None:
                 "Add a ticker", placeholder="e.g. KO, ASML, V",
                 help="US-listed stocks and ETFs resolvable by IBKR SMART routing.",
             )
-            if st.form_submit_button("Add to universe", use_container_width=True):
+            if st.form_submit_button("Add to universe", width="stretch"):
                 if not new_symbol.strip():
                     st.warning("Enter a ticker first.")
                 else:
                     try:
+                        if new_symbol.strip().upper() in {r["symbol"] for r in rows}:
+                            st.warning("This ticker is already tracked. Use Reactivate to resume coverage.")
+                            return
                         added = universe.add(new_symbol)
-                        st.success(f"{added} added — sync to fetch its history.")
-                        st.rerun()
+                        theme.receipt("success", f"{added} added to coverage. Sync to fetch its history.")
                     except ValueError as exc:
                         st.error(str(exc))
 
@@ -152,12 +153,11 @@ def _render_universe(market) -> None:
         if inactive:
             target = st.selectbox("Inactive tickers", inactive,
                                   key="reactivate_symbol")
-            if st.button("Reactivate", use_container_width=True):
+            if st.button("Reactivate", width="stretch"):
                 universe.set_active(target, True)
                 st.rerun()
         else:
-            st.caption("Deactivated tickers keep their history but stop being "
-                       "synced and traded.")
+            st.caption("Pausing a ticker blocks new entries. Existing positions still need monitoring.")
 
     with right:
         table = pd.DataFrame([{
@@ -176,7 +176,7 @@ def _render_universe(market) -> None:
             cols = st.columns([3, 1])
             target = cols[0].selectbox("Ticker to pause", active,
                                        key="pause_symbol")
-            if cols[1].button("Pause", use_container_width=True):
+            if cols[1].button("Pause", width="stretch"):
                 universe.set_active(target, False)
                 st.rerun()
 
@@ -201,58 +201,61 @@ def _render_price_explorer(market, coverage) -> None:
     )
 
 
-def render(store=None) -> None:
-    theme.page_header(
-        "Data",
-        "Data & Universe",
-        "What the Gateway has actually delivered, and the tickers this lab "
-        "is allowed to trade.",
+def impact_status(store, symbol):
+    """Return current eligibility and reasons for both research views."""
+    from marketmind.compliance import (
+        AssetClass, is_whitelisted_etf, is_whitelisted_metal, screen_symbol,
     )
+    from marketmind.ethics.filter import load_ethics_filter
 
-    state = sync_status(get_state())
-    market = get_market()
-    coverage = market.coverage()
-    summary = market.summary()
+    policy = load_ethics_filter()
+    if is_whitelisted_etf(symbol):
+        return policy.is_whitelisted_etf(symbol), "ETF", "ETF whitelist changed"
+    if is_whitelisted_metal(symbol):
+        return False, "Metal", "Only stock listings and eligible ETFs are supported here."
 
-    theme.card_row([
-        theme.card("Active instruments", f"{summary['instruments']}",
-                   "One table drives ingestion and trading"),
-        theme.card("Data-ready", f"{summary['ready']}",
-                   f"≥ {config.MIN_BARS_FOR_SIGNALS} fresh daily bars",
-                   tone="blue" if summary["ready"] else "default"),
-        theme.card("Daily bars stored", f"{summary['bars']:,}",
-                   f"Idempotent upserts · {config.HISTORY_DURATION} history"),
-    ])
+    fund = store.get_fundamental_data(symbol)
+    sector = (fund.sector or "").strip() if fund else ""
+    ratio = fund.debt_to_market_cap if fund else None
+    result = screen_symbol(symbol, AssetClass.EQUITY, sector, ratio)
+    notes = (["Missing sector"] if not sector else []) + list(result.reasons)
+    if not notes and (policy.is_excluded_sector(sector) or not policy.is_debt_ratio_compliant(ratio)):
+        notes.append("Check updated impact policy")
+    return not notes, "Equity", " · ".join(notes)
 
-    theme.section("IBKR sync", "One connection at a time")
-    _render_sync(state)
 
-    tabs = st.tabs([
-        "Coverage", "Universe", "Prices", "Sync log",
-    ])
-    with tabs[0]:
-        if coverage:
-            st.dataframe(_coverage_table(coverage), width="stretch",
-                         hide_index=True)
-            st.caption(
-                "Ready = enough daily bars and a sync within "
-                f"{config.DATA_STALE_HOURS}h. Partial = some history but not "
-                "enough or too old. The runner refreshes stale data on its own "
-                "connection when it starts."
-            )
+def impact_preview(store, symbol):
+    """Apply the project's screen to the same stored fundamentals used at entry."""
+    eligible, kind, detail = impact_status(store, symbol)
+    if kind != "Equity":
+        if eligible:
+            theme.pills([theme.pill("Impact · eligible ETF", "ok")])
         else:
-            theme.empty("The universe is empty", "Add a ticker below.")
-    with tabs[1]:
-        _render_universe(market)
-    with tabs[2]:
-        _render_price_explorer(market, coverage)
-    with tabs[3]:
-        logs = market.sync_log(100)
-        if logs:
-            st.dataframe(pd.DataFrame(logs).rename(columns={
-                "symbol": "Symbol", "update_type": "Type", "records": "Bars",
-                "started_at": "Started (UTC)", "completed_at": "Completed (UTC)",
-                "status": "Status", "error": "Error",
-            }), width="stretch", hide_index=True)
-        else:
-            theme.empty("No sync yet", "Each symbol's ingestion result is audited here.")
+            st.warning("Impact · " + detail)
+        return eligible
+    fund = store.get_fundamental_data(symbol)
+    sector = (fund.sector or "").strip() if fund else ""
+    ratio = fund.debt_to_market_cap if fund else None
+    if eligible:
+        theme.pills([theme.pill("Impact · passed", "ok"), theme.pill(sector),
+                     theme.pill(f"Debt / market cap {ratio:.2%}")])
+    else:
+        st.warning("Impact · " + detail)
+
+    with st.expander(f"Review impact inputs for {symbol}"):
+        if fund:
+            st.caption(f"Source · {fund.source} · last updated {fund.last_updated:%Y-%m-%d}")
+        with st.form(f"impact_{symbol}"):
+            sector_value = st.text_input("Verified sector", value=sector)
+            percent = st.number_input("Debt / market capitalization (%)", min_value=0.0,
+                                      value=ratio * 100 if ratio is not None else None,
+                                      step=0.01, format="%.4f")
+            if st.form_submit_button("Save verified inputs"):
+                if not sector_value.strip() or percent is None:
+                    st.warning("Supply both the verified sector and debt ratio.")
+                else:
+                    from marketmind.cockpit.state import get_market
+                    get_market().set_fundamental(symbol, sector=sector_value.strip(),
+                                                 debt_to_market_cap=percent / 100)
+                    theme.receipt("success", f"Updated impact inputs for {symbol}.")
+    return eligible

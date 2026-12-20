@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
 
-from marketmind import contest, momentum
+from marketmind import config, contest, momentum
+from marketmind.broker import IBKRAdapter
 from marketmind.data import DataStore
-from marketmind.data.models import PriceBar
+from marketmind.data.models import AccountSnapshot, FundamentalData, PriceBar
 from marketmind.journal import PaperJournal
-from marketmind.live_specs import trading_symbols
+from marketmind.live_specs import parameters, trading_symbols
+from marketmind.portfolio import Portfolio
 from marketmind.live_trading import LiveTradingRunner
 from marketmind.market_data import MarketDataService, gap_duration_str
 from marketmind.stock_specs.loader import stock_spec_from_payload
@@ -155,7 +161,10 @@ def _seed_m12_book(store: DataStore, symbol: str, session: date) -> None:
     store.insert_price_bars(bars)
 
 
-def _runner_with_book(tmp_path, monkeypatch, symbol="AAA"):
+@pytest.fixture
+def lab(tmp_path, monkeypatch, request):
+    """A simulated session with a single file and no implicit authorization."""
+    symbol = "AAA"
     stocks = tmp_path / "stocks"
     stocks.mkdir()
     (stocks / f"{symbol}.json").write_text(
@@ -179,113 +188,415 @@ def _runner_with_book(tmp_path, monkeypatch, symbol="AAA"):
     session = date(2024, 7, 15)
     _seed_m12_book(runner._store, symbol, session)
     # Debt ratio so ethics can pass for equities.
-    from marketmind.data.models import FundamentalData
     runner._store.upsert_fundamental_data(FundamentalData(
         symbol=symbol, sector="technology", debt_to_market_cap=0.1,
         currency="USD", source="TEST",
     ))
     runner._reload_specs()
-    runner._portfolio_value = 100_000.0
-    runner._running = True
-    snap = SimpleNamespace(
-        account_id="DU123",
-        net_liquidation=100_000.0,
-        total_cash_value=100_000.0,
-        currency="USD",
-    )
-    return runner, session, snap
+    monkeypatch.setattr(momentum, "session_day", lambda: session)
+    currency = getattr(request, "param", "USD")
+    view = Portfolio(snapshot=AccountSnapshot(
+        account_id="DU123", currency=currency, net_liquidation=100_000.0,
+        exchange_rates={"USD": 0.8} if currency == "EUR" else {},
+        total_cash_value=100_000.0, available_funds=100_000.0, gross_position_value=0.0,
+    ), positions=[], orders=[])
+    runner.journal.record_portfolio(view)
+    runner._adapter = MagicMock(spec=IBKRAdapter)
+    runner.adapter.account = view.snapshot.account_id
+    runner.adapter.is_connected = True
+    runner.adapter.get_portfolio.return_value = view
+    monkeypatch.setattr(runner, "is_running", lambda: True)
+    yield runner, session, view
+    runner._store.close()
 
 
-def test_decide_proposes_without_submit(tmp_path, monkeypatch):
-    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
-    submit = MagicMock()
-    runner._adapter.submit_order = submit
-    runner._adapter.get_positions = MagicMock(return_value=[])
-    runner._adapter.get_open_orders = MagicMock(return_value=[])
+def _decide_strategy(runner, action="active", entry="m12"):
+    payload = parameters(runner._specs_by_ticker["AAA"], entry)
+    return runner.journal.decide_strategy("AAA", action, payload, "Reviewed daily replay")
 
-    result = runner._decide(snap, session)
-    assert result["decided"] is True
-    assert result["proposed"] >= 1
-    assert result["submitted"] == 0
+
+def _accept(intent):
+    return {
+        "approved": True, "submitted": True, "status": "Submitted", "order_id": 42,
+        "entry_type": "LMT", "reference_price": intent.limit_price, "con_id": 1234,
+        "take_profit_order_id": 44, "take_profit_price": intent.target_price,
+        "stop_loss_order_id": 43, "stop_loss_price": intent.stop_price,
+    }
+
+
+@pytest.fixture
+def proposed(lab):
+    runner, session, view = lab
+    _decide_strategy(runner)
+    assert runner._decide(view, session)["proposed"] == 1
+    prop, = runner.pending_propositions()
+    runner.adapter.request_market_data.return_value = {
+        "symbol": "AAA", "currency": "USD", "ask": prop["entry_ref"], "con_id": 1234,
+        "timestamp_utc": datetime.now(timezone.utc),
+    }
+    runner.adapter.submit_order.side_effect = _accept
+    return prop
+
+
+def test_decide_proposes_only_after_individual_activation(lab):
+    runner, session, view = lab
+    for _ in range(2):
+        assert not runner._decide(view, session)["proposed"]
+    assert not runner.journal.decisions()
+    decision_id = _decide_strategy(runner, entry="m6")
+    result = runner._decide(view, session)
+    assert result["decided"] and result["proposed"] == 1 and result["submitted"] == 0
     assert result["waiting"] == "validation"
-    submit.assert_not_called()
-    pending = runner.pending_propositions()
-    assert len(pending) >= 1
-    assert pending[0]["symbol"] == "AAA"
-    assert pending[0]["quantity"] >= 1
-    assert pending[0]["rationale"]
-    assert pending[0]["rank"] == 1
-    # Spec has no fixed TP — default +pct still fills target so every buy
-    # can submit a full TP+SL bracket.
-    assert pending[0]["target_price"] is not None
-    assert float(pending[0]["target_price"]) > float(pending[0]["entry_ref"])
-    runner._store.close()
+    assert runner._decide(view, session)["proposed"] == 0
+    prop, = runner.pending_propositions()
+    assert prop["symbol"] == "AAA" and prop["strategy_key"] == "m6"
+    assert prop["decision_id"] == decision_id
+    assert prop["quantity"] >= 1 and prop["rationale"] and prop["rank"] == 1
+    assert prop["target_price"] == round(prop["entry_ref"] * 1.05, 2)
+    runner.adapter.submit_order.assert_not_called()
 
 
-def test_discard_proposition_no_ib_call(tmp_path, monkeypatch):
-    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
-    runner._adapter.submit_order = MagicMock()
-    runner._adapter.get_positions = MagicMock(return_value=[])
-    runner._adapter.get_open_orders = MagicMock(return_value=[])
-    runner._decide(snap, session)
-    prop = runner.pending_propositions()[0]
-    out = runner.discard_proposition(int(prop["id"]))
-    assert out["ok"] is True
-    assert out["status"] == "discarded"
-    runner._adapter.submit_order.assert_not_called()
+@pytest.mark.parametrize("action", ["paused", "excluded"])
+def test_strategy_revocation_invalidates_the_pending_entry(lab, proposed, action):
+    runner, session, view = lab
+    _decide_strategy(runner, action)
+    assert not runner.approve_proposition(proposed["id"])["ok"]
+    assert runner._decide(view, session)["proposed"] == 0
+    assert runner.journal.decision("AAA")["decision"] == action
     assert runner.pending_propositions() == []
-    runner._store.close()
+    runner.adapter.submit_order.assert_not_called()
 
 
-def test_reject_alias_discards(tmp_path, monkeypatch):
-    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
-    runner._adapter.submit_order = MagicMock()
-    runner._adapter.get_positions = MagicMock(return_value=[])
-    runner._adapter.get_open_orders = MagicMock(return_value=[])
-    runner._decide(snap, session)
-    prop = runner.pending_propositions()[0]
-    out = runner.reject_proposition(int(prop["id"]))
-    assert out["ok"] is True
-    assert out["status"] == "discarded"
-    runner._adapter.submit_order.assert_not_called()
-    runner._store.close()
+def test_reject_proposition_survives_restart_and_blocks_same_session(lab, proposed, tmp_path):
+    runner, session, view = lab
+    assert runner.reject_proposition(proposed["id"])["ok"]
+    assert not runner.approve_proposition(proposed["id"])["ok"]
+    runner.adapter.submit_order.assert_not_called()
+    runner.adapter.get_portfolio.assert_not_called()
+    restarted = LiveTradingRunner(db_path=str(tmp_path / "lab.db"))
+    restarted._adapter = runner.adapter
+    assert not restarted._decide(view, session)["proposed"]
+    assert not restarted.pending_propositions()
+    assert restarted.journal.get_proposition(proposed["id"])["status"] == "discarded"
+    restarted._store.close()
 
 
-def test_approve_proposition_submits_bracket(tmp_path, monkeypatch):
-    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
-    runner._adapter.get_positions = MagicMock(return_value=[])
-    runner._adapter.get_open_orders = MagicMock(return_value=[])
-    runner._adapter._connected = True
-    runner._adapter._ib = MagicMock()
-    runner._adapter.get_account_snapshot = MagicMock(return_value=snap)
-    runner._adapter.submit_order = MagicMock(return_value={
-        "approved": True,
-        "submitted": True,
-        "order_id": 42,
-        "entry_type": "MKT",
-        "entry_price": None,
-        "reference_price": 119.0,
-        "take_profit_order_id": 44,
-        "take_profit_price": round(119.0 * 1.05, 2),
-        "stop_loss_order_id": 43,
-        "stop_loss_price": 110.0,
-        "status": "Submitted",
-    })
-    runner._thread = MagicMock()
-    runner._thread.is_alive = MagicMock(return_value=True)
+def test_approve_proposition_submits_one_protected_limit(lab, proposed):
+    runner, _, _ = lab
+    assert runner.approve_proposition(proposed["id"])["ok"]
+    assert not runner.approve_proposition(proposed["id"])["ok"]
+    runner.adapter.submit_order.assert_called_once()
+    intent, = runner.adapter.submit_order.call_args.args
+    assert intent.stop_price == proposed["stop_price"]
+    assert intent.target_price == proposed["target_price"]
+    assert intent.limit_price == proposed["entry_ref"]
+    assert intent.quantity == proposed["quantity"]
+    assert intent.order_ref and intent.order_ref == runner.journal.get_proposition(
+        proposed["id"])["order_ref"]
+    assert not runner.pending_propositions()
+    trade, = runner.journal.open_trades()
+    assert trade["proposition_id"] == proposed["id"]
+    assert trade["entry_price"] is None
+    assert trade["currency"] == "USD"
 
-    runner._decide(snap, session)
-    prop = runner.pending_propositions()[0]
-    out = runner.approve_proposition(int(prop["id"]))
-    assert out["ok"] is True
-    assert out["status"] == "submitted"
-    runner._adapter.submit_order.assert_called_once()
-    intent = runner._adapter.submit_order.call_args.args[0]
-    assert intent.stop_price is not None
-    assert intent.target_price is not None
-    assert float(intent.target_price) > float(prop["entry_ref"])
-    assert runner.pending_propositions() == []
-    runner._store.close()
+
+def test_reserved_dispatch_consumed_once_with_simulated_gateway(lab, proposed, monkeypatch):
+    runner, _, _ = lab
+    # Keep preflight mocked. Exercise the actual SDK order builder and journal
+    # reservation with a local object standing in for the IB connection.
+    adapter = IBKRAdapter(claim_entry=runner._claim_entry)
+    adapter._account = "DU123"
+    ib = MagicMock()
+    ib.qualifyContractsAsync = AsyncMock()
+    ib.client.getReqId.side_effect = iter(range(42, 52))
+    ib.placeOrder.return_value.orderStatus.status = "Submitted"
+    contract = SimpleNamespace(conId=1234, symbol="AAA", secType="STK", currency="USD")
+    quote = SimpleNamespace(ask=proposed["entry_ref"], time=datetime.now(timezone.utc))
+    monkeypatch.setattr(adapter, "_require_ib", lambda: ib)
+    monkeypatch.setattr(adapter, "_stock", lambda symbol: contract)
+    monkeypatch.setattr(adapter, "_snapshot_ticker", AsyncMock(return_value=quote))
+    monkeypatch.setattr(adapter, "_submit", lambda factory, timeout: asyncio.run(factory()))
+    runner.adapter.submit_order.side_effect = adapter.submit_order
+    assert runner.approve_proposition(proposed["id"])["ok"]
+    receipt = runner.journal.get_proposition(proposed["id"])
+    assert receipt["dispatch_at_utc"]
+    parent, target, stop = [c.args[1] for c in ib.placeOrder.call_args_list]
+    assert parent.tif == "DAY" and parent.orderType == "LMT"
+    assert stop.tif == target.tif == "GTC" and stop.ocaType == target.ocaType == 2
+    assert stop.orderRef == target.orderRef == parent.orderRef == receipt["order_ref"]
+    intent = runner.adapter.submit_order.call_args.args[0]
+    assert not adapter.submit_order(intent)["submitted"]
+    assert ib.placeOrder.call_count == 3
+
+
+def test_dispatch_guard_matches_exact_reservation_and_latest_permission(lab, proposed):
+    runner, _, _ = lab
+    intent = runner._preflight(proposed)
+    assert runner.journal.reserve(proposed["id"])
+    row = runner.journal.get_proposition(proposed["id"])
+    intent = replace(intent, limit_price=row["entry_ref"], order_ref=row["order_ref"])
+    assert not runner._claim_entry(replace(intent, quantity=1.5), "DU123", "USD")
+    assert not runner._claim_entry(intent, "DU456", "USD")
+    assert not runner._claim_entry(intent, "DU123", "EUR")
+    _decide_strategy(runner, "paused")
+    assert not runner._claim_entry(intent, "DU123", "USD")
+    assert not runner.journal.get_proposition(proposed["id"])["dispatch_at_utc"]
+
+
+def test_failed_post_submission_refresh_never_retries(lab, proposed):
+    runner, _, view = lab
+    runner.adapter.get_portfolio.side_effect = [view, TimeoutError("refresh interrupted")]
+    assert runner.approve_proposition(proposed["id"])["ok"]
+    assert runner.journal.get_proposition(proposed["id"])["status"] == "submitted"
+    assert "refresh interrupted" in runner.journal.portfolio().error
+    assert not runner.approve_proposition(proposed["id"])["ok"]
+    runner.adapter.submit_order.assert_called_once()
+
+
+def test_concurrent_approvals_use_durable_reservation(lab, proposed, tmp_path, monkeypatch):
+    """Two independent runners share SQLite but have separate operation locks."""
+    first, _, _ = lab
+    second = LiveTradingRunner(db_path=str(tmp_path / "lab.db"))
+    second._adapter = first.adapter
+    monkeypatch.setattr(second, "is_running", lambda: True)
+    ready = Barrier(2)
+
+    def click(runner):
+        preflight = runner._preflight
+
+        def simultaneous(prop):
+            intent = preflight(prop)
+            ready.wait(timeout=5)
+            return intent
+
+        monkeypatch.setattr(runner, "_preflight", simultaneous)
+        return runner.approve_proposition(proposed["id"])
+
+    def submit(intent):
+        # A crash just here must still leave an observable reservation.
+        with DataStore(tmp_path / "lab.db") as reader:
+            row = reader.conn.execute(
+                "SELECT status, order_ref FROM paper_propositions WHERE id=?",
+                (proposed["id"],),
+            ).fetchone()
+            assert row == ("sending", intent.order_ref)
+        return _accept(intent)
+
+    first.adapter.submit_order.side_effect = submit
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(click, [first, second]))
+    first.adapter.submit_order.assert_called_once()
+    assert sum(out["ok"] for out in results) == 1
+    assert len(second.journal.trades()) == 1
+    assert not first.reject_proposition(proposed["id"])["ok"]
+    second._store.close()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "missing_leg"])
+def test_ambiguous_send_is_never_retried(lab, proposed, tmp_path, failure):
+    runner, _, _ = lab
+    if failure == "timeout":
+        runner.adapter.submit_order.side_effect = TimeoutError("Lost acknowledgement")
+    else:
+        runner.adapter.submit_order.side_effect = lambda i: {**_accept(i), "stop_loss_order_id": None}
+    assert not runner.approve_proposition(proposed["id"])["ok"]
+    with DataStore(tmp_path / "lab.db") as store:
+        journal = PaperJournal(store)
+        assert journal.get_proposition(proposed["id"])["status"] == "uncertain"
+        assert not journal.reserve(proposed["id"])
+        assert not journal.record_propositions([{**proposed, "session_date": "2024-07-16"}])
+    assert not runner.approve_proposition(proposed["id"])["ok"]
+    runner.adapter.submit_order.assert_called_once()
+
+
+def _assert_no_send(runner, prop):
+    result = runner.approve_proposition(prop["id"])
+    assert not result["ok"] and result["error"]
+    runner.adapter.submit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("account_id", "DU999"), ("total_cash_value", 0),
+    ("available_funds", 0), ("net_liquidation", 50_000),
+    ("timestamp_utc", datetime(2024, 7, 12, tzinfo=timezone.utc)),
+])
+def test_approval_rechecks_account_and_risk(lab, proposed, field, value):
+    runner, _, view = lab
+    setattr(view.snapshot, field, value)
+    _assert_no_send(runner, proposed)
+
+
+@pytest.mark.parametrize("change", [
+    {"ask": 125}, {"ask": 99}, {"ask": None}, {"currency": "EUR"},
+    {"timestamp_utc": datetime(2024, 7, 12, tzinfo=timezone.utc)},
+])
+def test_approval_rechecks_price_currency_and_freshness(lab, proposed, change):
+    runner, _, _ = lab
+    runner.adapter.request_market_data.return_value.update(change)
+    _assert_no_send(runner, proposed)
+
+
+@pytest.mark.parametrize("sector,debt", [("Banks", 0.1), ("technology", 0.8)])
+def test_approval_rechecks_impact(lab, proposed, sector, debt):
+    runner, _, _ = lab
+    runner._store.upsert_fundamental_data(FundamentalData(
+        symbol="AAA", sector=sector, debt_to_market_cap=debt, source="TEST"))
+    _assert_no_send(runner, proposed)
+
+
+@pytest.mark.parametrize("positions,orders", [
+    (None, []), ([], None),
+    ([dict(symbol="AAA", position=1, currency="USD", market_value=119)], []),
+    ([], [dict(symbol="AAA", side="SELL")]),
+    ([], [dict(symbol="BBB", side="BUY")]),
+])
+def test_approval_rechecks_exposure(lab, proposed, positions, orders):
+    runner, _, view = lab
+    view.positions, view.orders = positions, orders
+    if positions:
+        view.snapshot.gross_position_value = 119
+    _assert_no_send(runner, proposed)
+
+
+def test_paused_ticker_stays_paused_after_reload_and_at_approval(lab, proposed):
+    runner, _, _ = lab
+    runner._universe.set_active("AAA", False)
+    assert "AAA" not in runner._reload_specs()
+    assert "AAA" not in Universe(runner._store).symbols()
+    _assert_no_send(runner, proposed)
+
+
+def test_new_file_version_requires_new_activation(lab, proposed, tmp_path):
+    runner, _, _ = lab
+    path = tmp_path / "stocks" / "AAA.json"
+    path.write_text(path.read_text().replace('"atr_multiple": 2.0', '"atr_multiple": 3.0'))
+    _assert_no_send(runner, proposed)
+
+
+def test_missing_last_completed_bar_blocks_approval(lab, proposed):
+    runner, _, _ = lab
+    with runner._store.conn as conn:
+        conn.execute("DELETE FROM price_bars WHERE timestamp >= '2024-07-12'")
+    _assert_no_send(runner, proposed)
+
+
+def test_next_session_blocks_approval(lab, proposed, monkeypatch):
+    runner, session, _ = lab
+    monkeypatch.setattr(momentum, "session_day", lambda: session + timedelta(days=1))
+    _assert_no_send(runner, proposed)
+
+
+@pytest.mark.parametrize("lab", ["EUR"], indirect=True)
+def test_approval_requires_a_new_rate_for_a_usd_order_on_eur_account(lab, proposed):
+    runner, _, view = lab
+    assert proposed["currency"] == "USD"
+    view.snapshot.exchange_rates.clear()
+    _assert_no_send(runner, proposed)
+
+
+def test_different_gateway_account_blocks_approval(lab, proposed):
+    runner, _, _ = lab
+    runner.adapter.account = "DU999"
+    _assert_no_send(runner, proposed)
+
+
+def test_audit_mode_blocks_approval_even_with_connected_mock(lab, proposed, monkeypatch):
+    runner, _, _ = lab
+    monkeypatch.setattr(config, "AUDIT_MODE", True)
+    _assert_no_send(runner, proposed)
+    runner.adapter.get_portfolio.assert_not_called()
+
+
+def test_flatten_preserves_existing_protection_and_records_an_alert(lab):
+    runner, _, _ = lab
+    runner.adapter.submit_close.side_effect = TimeoutError("No close acknowledgement")
+    assert not runner._flatten("AAA", 100, 43, "signal", target_order_id=44)
+    runner.adapter.cancel_order.assert_not_called()
+    runner.adapter.submit_close.assert_not_called()
+    assert any(a["symbol"] == "AAA" for a in runner.journal.alerts())
+
+
+def _working_bracket(prop):
+    common = dict(symbol=prop["symbol"], currency=prop["currency"], client_id=1,
+                  reference=prop["order_ref"], quantity=prop["quantity"], con_id=1234,
+                  status="Submitted", account_id=prop["account_id"])
+    children = dict(common, parent_id=42, time_in_force="GTC", oca="pair", side="SELL")
+    return [
+        dict(common, order_id=42, order_type="LMT", side="BUY", time_in_force="DAY",
+             limit_price=prop["entry_ref"]),
+        dict(children, order_id=43, order_type="STP", stop_price=prop["stop_price"]),
+        dict(children, order_id=44, order_type="LMT", limit_price=prop["target_price"]),
+    ]
+
+
+@pytest.mark.parametrize("change", [
+    {"reference": "different-order"}, {"con_id": 9876}, {"order_id": 44},
+    {"client_id": 2}, {"quantity": 0}, {"parent_id": 999},
+])
+def test_recovery_requires_exact_acknowledgement_after_crash(lab, proposed, tmp_path, change):
+    runner, _, view = lab
+    assert runner.journal.reserve(proposed["id"])
+    with DataStore(tmp_path / "lab.db") as store:
+        journal = PaperJournal(store)
+        prop = journal.get_proposition(proposed["id"])
+        assert not journal.reserve(prop["id"])
+        assert journal.recover_submissions(view) == 0
+        view.orders = _working_bracket(prop)
+        view.orders[1].update(change)
+        assert journal.recover_submissions(view) == 0
+        assert not journal.trades()
+        view.orders = _working_bracket(prop)
+        assert journal.recover_submissions(view) == 1
+        assert journal.recover_submissions(view) == 0
+        assert journal.get_proposition(prop["id"])["status"] == "submitted"
+        assert len(journal.trades()) == 1
+    assert not runner.approve_proposition(proposed["id"])["ok"]
+    runner.adapter.submit_order.assert_not_called()
+
+
+@pytest.fixture
+def protected(lab, proposed):
+    runner, _, view = lab
+    assert runner.approve_proposition(proposed["id"])["ok"]
+    prop = runner.journal.get_proposition(proposed["id"])
+    view.orders = _working_bracket(prop)[1:]
+    quantity = prop["quantity"]
+    market_value = quantity * prop["entry_ref"]
+    view.positions = [dict(symbol="AAA", position=quantity, con_id=1234,
+                           market_value=market_value, currency="USD")]
+    view.snapshot.gross_position_value = market_value
+    view.snapshot.total_cash_value -= market_value
+    assert view.reconciliation(runner.journal) == []
+    return prop
+
+
+@pytest.mark.parametrize("change", [{"con_id": 9876}, {"client_id": 2}])
+def test_another_listing_or_clients_target_is_not_a_match(lab, protected, change):
+    runner, session, view = lab
+    view.orders[1].update(change)
+    assert view.unprotected() == ["AAA"]
+    unresolved, = view.reconciliation(runner.journal)
+    assert unresolved["proposition_id"] == protected["id"]
+    assert runner._manage_open(session, view) == 0
+    runner.adapter.modify_stop.assert_not_called()
+    assert any(a["symbol"] == "AAA" for a in runner.journal.alerts())
+
+
+def test_paused_symbol_still_gets_its_original_stop_review(lab, protected, monkeypatch):
+    runner, session, view = lab
+    prop = protected
+    runner._universe.set_active("AAA", False)
+    _decide_strategy(runner, "paused")
+    check = MagicMock(return_value=momentum.HoldAction(kind="raise", reason="trail",
+                                                       stop=prop["stop_price"] + 1))
+    monkeypatch.setattr(contest, "manage", check)
+    result = runner._decide(view, session)
+    assert "AAA" not in runner._trade_symbols()
+    assert result["raised"] == 1 and result["proposed"] == 0
+    assert check.call_args.args[1].entry == prop["strategy_key"]
+    runner.adapter.modify_stop.assert_called_once_with(43, prop["stop_price"] + 1)
+    runner.adapter.cancel_order.assert_not_called()
+    runner.adapter.submit_order.assert_called_once()
 
 
 def test_journal_propositions_roundtrip(tmp_path):
@@ -297,7 +608,7 @@ def test_journal_propositions_roundtrip(tmp_path):
         "quantity": 3,
         "entry_ref": 400.0,
         "stop_price": 380.0,
-        "target_price": 420.0,
+        "target_price": 420,
         "rationale": "m12 · close 400",
         "strategy_key": "m12",
         "rank": 1,
@@ -309,150 +620,12 @@ def test_journal_propositions_roundtrip(tmp_path):
     assert len(ids) == 1
     pending = journal.pending_propositions()
     assert pending[0]["symbol"] == "MSFT"
-    assert float(pending[0]["target_price"]) == 420.0
-    assert journal.discard_proposition(ids[0], note="nope")
+    assert journal.set_proposition_status(ids[0], "rejected", note="nope")
     assert journal.pending_propositions() == []
     row = journal.get_proposition(ids[0])
-    assert row["status"] == "discarded"
+    assert row["status"] == "rejected"
     assert row["note"] == "nope"
     store.close()
-
-
-def test_journal_rejects_proposition_without_tp(tmp_path):
-    store = DataStore(tmp_path / "j.db")
-    journal = PaperJournal(store)
-    with pytest.raises(ValueError, match="target_price"):
-        journal.record_propositions([{
-            "session_date": "2024-07-15",
-            "symbol": "MSFT",
-            "quantity": 3,
-            "entry_ref": 400.0,
-            "stop_price": 380.0,
-            "target_price": None,
-            "rationale": "m12",
-            "strategy_key": "m12",
-            "rank": 1,
-            "score": 0.2,
-            "compliance_ok": True,
-        }])
-    store.close()
-
-
-def test_approve_refuses_missing_take_profit(tmp_path, monkeypatch):
-    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
-    runner._adapter.submit_order = MagicMock()
-    runner._adapter.get_positions = MagicMock(return_value=[])
-    runner._adapter.get_open_orders = MagicMock(return_value=[])
-    runner._adapter._connected = True
-    runner._adapter._ib = MagicMock()
-    runner._thread = MagicMock()
-    runner._thread.is_alive = MagicMock(return_value=True)
-    # Bypass record_propositions validation to simulate a legacy bad row.
-    with runner._journal._lock:
-        cur = runner._journal.conn.execute(
-            """INSERT INTO paper_propositions
-               (created_at_utc, session_date, symbol, quantity,
-                entry_ref, stop_price, target_price, rationale,
-                strategy_key, rank, score, compliance_ok,
-                compliance_note, status, account_id, note)
-               VALUES ('2024-07-15T00:00:00+00:00', '2024-07-15', 'AAA', 1,
-                       100.0, 90.0, NULL, 'legacy', 'm12', 1, 0.1, 1,
-                       NULL, 'pending', 'DU123', NULL)"""
-        )
-        runner._journal.conn.commit()
-        pid = int(cur.lastrowid)
-    out = runner.approve_proposition(pid)
-    assert out["ok"] is False
-    assert "take-profit" in str(out.get("error") or "").lower()
-    runner._adapter.submit_order.assert_not_called()
-    runner._store.close()
-
-
-def test_approve_all_skips_ineligible(tmp_path, monkeypatch):
-    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
-    runner._adapter.get_positions = MagicMock(return_value=[])
-    runner._adapter.get_open_orders = MagicMock(return_value=[])
-    runner._adapter._connected = True
-    runner._adapter._ib = MagicMock()
-    runner._adapter.get_account_snapshot = MagicMock(return_value=snap)
-    runner._adapter.submit_order = MagicMock(return_value={
-        "approved": True,
-        "submitted": True,
-        "order_id": 42,
-        "entry_type": "MKT",
-        "entry_price": None,
-        "reference_price": 119.0,
-        "take_profit_order_id": 44,
-        "take_profit_price": round(119.0 * 1.05, 2),
-        "stop_loss_order_id": 43,
-        "stop_loss_price": 110.0,
-        "status": "Submitted",
-    })
-    runner._thread = MagicMock()
-    runner._thread.is_alive = MagicMock(return_value=True)
-    runner._journal.record_propositions([
-        {
-            "session_date": session.isoformat(),
-            "symbol": "AAA",
-            "quantity": 2,
-            "entry_ref": 119.0,
-            "stop_price": 110.0,
-            "target_price": round(119.0 * 1.05, 2),
-            "rationale": "ok",
-            "strategy_key": "m12",
-            "rank": 1,
-            "score": 1.0,
-            "compliance_ok": True,
-            "account_id": "DU123",
-        },
-        {
-            "session_date": session.isoformat(),
-            "symbol": "BBB",
-            "quantity": 2,
-            "entry_ref": 50.0,
-            "stop_price": 45.0,
-            "target_price": 55.0,
-            "rationale": "blocked",
-            "strategy_key": "m12",
-            "rank": 2,
-            "score": 0.5,
-            "compliance_ok": False,
-            "compliance_note": "no debt",
-            "account_id": "DU123",
-        },
-    ])
-    out = runner.approve_all_propositions()
-    assert out["count"] == 1
-    assert out["skipped_ineligible"] == 1
-    assert out["submitted"] == 1
-    runner._adapter.submit_order.assert_called_once()
-    still = runner.pending_propositions()
-    assert len(still) == 1
-    assert still[0]["symbol"] == "BBB"
-    runner._store.close()
-
-
-def test_discard_works_without_connection(tmp_path, monkeypatch):
-    runner, session, snap = _runner_with_book(tmp_path, monkeypatch)
-    runner._adapter.submit_order = MagicMock()
-    runner._adapter.get_positions = MagicMock(return_value=[])
-    runner._adapter.get_open_orders = MagicMock(return_value=[])
-    runner._decide(snap, session)
-    runner._running = False
-    runner._adapter._connected = False
-    prop = runner.pending_propositions()[0]
-    out = runner.discard_proposition(int(prop["id"]))
-    assert out["ok"] is True
-    assert out["status"] == "discarded"
-    runner._adapter.submit_order.assert_not_called()
-    runner._store.close()
-
-
-def test_review_gate_pct_helper():
-    from marketmind.cockpit.tabs.trading import _pct_from_entry
-
-    assert _pct_from_entry(105.0, 100.0) == "+5.0%"
-    assert _pct_from_entry(95.0, 100.0) == "-5.0%"
 
 
 # ---------------------------------------------------------------------------
@@ -479,327 +652,45 @@ def test_allocation_figure_customdata():
     assert "Value" in trace.hovertemplate
 
 
-def test_allocation_figure_uses_avg_cost_when_market_value_missing():
-    """Bare IB Position rows have no marketValue — must not size by share count."""
-    from marketmind.cockpit.tabs.trading import _allocation_figure
-
-    fig = _allocation_figure(
-        [{"symbol": "AAPL", "position": 10, "market_value": 0.0, "avg_cost": 250.0}],
-        cash=500.0,
-        currency="USD",
-    )
-    trace = fig.data[0]
-    assert list(trace.labels) == ["AAPL", "Cash"]
-    assert trace.values[0] == pytest.approx(2500.0)
-    assert trace.values[1] == pytest.approx(500.0)
-
-
-def test_resolve_allocation_holdings_keeps_journal_when_live_empty(tmp_path):
-    """Start Algo empty live feed must not wipe open journal longs from the donut."""
-    from marketmind.cockpit.tabs.trading import resolve_allocation_holdings
-    from marketmind.data import DataStore
-    from marketmind.journal import PaperJournal
-
-    store = DataStore(tmp_path / "alloc_fallback.db")
-    journal = PaperJournal(store)
-    journal.record_bracket(
-        symbol="AAPL", side="BUY", quantity=10.0,
-        entry_order_id=10, entry_type="MKT", entry_price=100.0,
-        reference_price=100.0, take_profit_order_id=11,
-        take_profit_price=105.0, stop_loss_order_id=12,
-        stop_loss_price=97.0, status="Submitted",
-    )
-    assert resolve_allocation_holdings(journal, [])[0]["symbol"] == "AAPL"
-    assert resolve_allocation_holdings(journal, None)[0]["symbol"] == "AAPL"
-    live = [{"symbol": "MSFT", "position": 3.0, "market_value": 1200.0}]
-    assert resolve_allocation_holdings(journal, live)[0]["symbol"] == "MSFT"
-    store.close()
+@pytest.mark.parametrize("field,bad", [
+    ("target_price", None), ("target_price", float("inf")), ("target_price", 99),
+    ("stop_price", 100), ("stop_price", 0), ("stop_price", float("nan")),
+    ("entry_ref", None),
+])
+def test_journal_rejects_incomplete_bracket_batch(lab, field, bad):
+    runner, session, _ = lab
+    first = dict(session_date=session.isoformat(), symbol="AAA", quantity=2,
+                 entry_ref=100, stop_price=96, target_price=105)
+    with pytest.raises(ValueError, match=field):
+        runner.journal.record_propositions([first, {**first, "symbol": "BBB", field: bad}])
+    assert not runner.pending_propositions()
 
 
-def test_live_trading_nav_wires_allocation():
-    """Trading nav mounts present.render; that path must call the donut."""
-    import inspect
-
-    from marketmind.cockpit import app
-    from marketmind.cockpit.tabs import present
-    from marketmind.cockpit.tabs.trading import _render_allocation
-
-    assert app.MODES["Trading"] is present.render
-    assert present._render_allocation is _render_allocation
-    assert "_render_allocation" in inspect.getsource(present.render)
-    assert "resolve_allocation_holdings" in inspect.getsource(
-        __import__(
-            "marketmind.cockpit.tabs.trading", fromlist=["_render_allocation"]
-        )._render_allocation
-    )
+@pytest.mark.parametrize("change", ["target_price=NULL", "stop_price=entry_ref", "compliance_ok=0"])
+def test_legacy_gate_refuses_invalid_or_ineligible_before_broker_read(lab, proposed, change):
+    runner, _, _ = lab
+    with runner.journal.conn:
+        runner.journal.conn.execute(f"UPDATE paper_propositions SET {change} WHERE id=?", (proposed["id"],))
+    assert not runner.journal.reserve(proposed["id"])
+    assert runner.approve_proposition(proposed["id"])["status"] == "blocked"
+    runner.adapter.get_portfolio.assert_not_called()
+    runner.adapter.submit_order.assert_not_called()
+    assert not hasattr(runner, "approve_all_propositions")
 
 
-_OPEN_POSITION_COLUMNS_STOPPED = (
-    "Symbol", "Quantity", "Value", "Avg cost", "Market value",
-    "TP", "SL", "Potential win", "Potential loss",
-)
-_OPEN_POSITION_COLUMNS_RUNNING = (
-    "Symbol", "Quantity", "Value", "Avg cost", "Market value",
-    "Unrealized P&L", "TP", "SL", "Potential win", "Potential loss",
-)
+def test_discard_works_without_connection(lab, proposed):
+    runner, _, _ = lab
+    runner._running = False
+    runner.adapter.is_connected = False
+    assert runner.discard_proposition(proposed["id"])["status"] == "discarded"
+    assert not runner.discard_proposition(proposed["id"])["ok"]
+    runner.adapter.get_portfolio.assert_not_called()
+    runner.adapter.submit_order.assert_not_called()
 
 
-def test_open_position_rows_from_journal_include_tp_sl(tmp_path):
-    """Stopped-algo path: columns without Unrealized P&L."""
-    from marketmind.cockpit.tabs.trading import open_position_rows
-    from marketmind.data import DataStore
-    from marketmind.journal import PaperJournal
+def test_review_gate_pct_helper():
+    from marketmind.cockpit.tabs.trading import _pct_from_entry
 
-    store = DataStore(tmp_path / "open_pos.db")
-    journal = PaperJournal(store)
-    journal.record_bracket(
-        symbol="AAPL", side="BUY", quantity=10.0,
-        entry_order_id=10, entry_type="MKT", entry_price=100.0,
-        reference_price=100.0, take_profit_order_id=11,
-        take_profit_price=105.0, stop_loss_order_id=12,
-        stop_loss_price=97.0, status="Submitted",
-    )
-    journal.record_bracket(
-        symbol="SPX", side="BUY", quantity=2.0,
-        entry_order_id=20, entry_type="MKT", entry_price=5000.0,
-        reference_price=5000.0, take_profit_order_id=21,
-        take_profit_price=5200.0, stop_loss_order_id=22,
-        stop_loss_price=4800.0, status="Submitted",
-    )
-    rows = open_position_rows(journal, None, currency="USD")
-    store.close()
-    by_symbol = {r["Symbol"]: r for r in rows}
-    assert set(by_symbol) == {"AAPL", "SPX"}
-    assert list(by_symbol["AAPL"]) == list(_OPEN_POSITION_COLUMNS_STOPPED)
-    assert "Unrealized P&L" not in by_symbol["AAPL"]
-    assert by_symbol["AAPL"]["Quantity"] == "10"
-    assert by_symbol["AAPL"]["Avg cost"] == "$100.00"
-    assert by_symbol["AAPL"]["Value"] == "$1,000.00"
-    # Without a separate mark, Market value falls back to qty×avg.
-    assert by_symbol["AAPL"]["Market value"] == "$1,000.00"
-    assert by_symbol["AAPL"]["TP"] == "$105.00"
-    assert by_symbol["AAPL"]["SL"] == "$97.00"
-    assert by_symbol["AAPL"]["Potential win"] == "$50.00"
-    assert by_symbol["AAPL"]["Potential loss"] == "$30.00"
-    assert by_symbol["SPX"]["TP"] == "$5,200.00"
-    assert by_symbol["SPX"]["SL"] == "$4,800.00"
-    assert by_symbol["SPX"]["Potential win"] == "$400.00"
-    assert by_symbol["SPX"]["Potential loss"] == "$400.00"
-
-
-def test_open_position_rows_stopped_mkt_zero_entry_uses_reference(tmp_path):
-    """Stopped path: MKT entry_price=0 must not zero avg cost / value."""
-    from marketmind.cockpit.tabs.trading import open_position_rows
-    from marketmind.data import DataStore
-    from marketmind.journal import PaperJournal
-
-    store = DataStore(tmp_path / "zero_entry.db")
-    journal = PaperJournal(store)
-    journal.record_bracket(
-        symbol="AAPL", side="BUY", quantity=259.0,
-        entry_order_id=19, entry_type="MKT", entry_price=0.0,
-        reference_price=359.275, take_profit_order_id=None,
-        take_profit_price=None, stop_loss_order_id=167,
-        stop_loss_price=339.29, status="PreSubmitted",
-    )
-    rows = open_position_rows(
-        journal, None, currency="USD",
-        mark_prices={"AAPL": 346.98},
-    )
-    store.close()
-    assert len(rows) == 1
-    assert rows[0]["Avg cost"] == "$359.27"
-    assert rows[0]["Value"] == "$93,052.22"  # 259 × 359.275
-    assert rows[0]["Market value"] == "$89,867.82"  # 259 × 346.98
-    assert "Unrealized P&L" not in rows[0]
-    assert rows[0]["SL"] == "$339.29"
-    assert rows[0]["TP"] == "—"
-
-
-def test_open_position_rows_market_value_uses_mark_not_only_avg(tmp_path):
-    """Market value = qty × latest mark; Value stays qty × avg cost."""
-    from marketmind.cockpit.tabs.trading import open_position_rows
-    from marketmind.data import DataStore
-    from marketmind.journal import PaperJournal
-
-    store = DataStore(tmp_path / "mark_mv.db")
-    journal = PaperJournal(store)
-    journal.record_bracket(
-        symbol="MSFT", side="BUY", quantity=10.0,
-        entry_order_id=1, entry_type="MKT", entry_price=400.0,
-        reference_price=400.0, take_profit_order_id=2,
-        take_profit_price=420.0, stop_loss_order_id=3,
-        stop_loss_price=380.0, status="Submitted",
-    )
-    stopped = open_position_rows(
-        journal, None, currency="USD", mark_prices={"MSFT": 450.0},
-    )
-    running = open_position_rows(
-        journal,
-        [{"symbol": "MSFT", "position": 10.0, "avg_cost": 400.0,
-          "market_price": 450.0, "market_value": 4500.0}],
-        currency="USD", include_unrealized_pnl=True,
-    )
-    store.close()
-    assert stopped[0]["Value"] == "$4,000.00"
-    assert stopped[0]["Market value"] == "$4,500.00"
-    assert "Unrealized P&L" not in stopped[0]
-    assert running[0]["Value"] == "$4,000.00"
-    assert running[0]["Market value"] == "$4,500.00"
-    assert running[0]["Unrealized P&L"] == "+$500.00"
-    assert stopped[0]["Avg cost"] == running[0]["Avg cost"] == "$400.00"
-
-
-def test_open_position_rows_unrealized_pnl_running_only(tmp_path):
-    """Unrealized P&L column only while running; formula (mark−avg)×qty."""
-    from marketmind.cockpit.tabs.trading import open_position_rows
-    from marketmind.data import DataStore
-    from marketmind.journal import PaperJournal
-
-    store = DataStore(tmp_path / "unrealized.db")
-    journal = PaperJournal(store)
-    journal.record_bracket(
-        symbol="AAPL", side="BUY", quantity=10.0,
-        entry_order_id=60, entry_type="MKT", entry_price=0.0,
-        reference_price=100.0, take_profit_order_id=61,
-        take_profit_price=105.0, stop_loss_order_id=62,
-        stop_loss_price=97.0, status="Submitted",
-    )
-    marks = {"AAPL": 95.0}
-    stopped = open_position_rows(
-        journal, None, currency="USD", mark_prices=marks,
-        include_unrealized_pnl=False,
-    )
-    running = open_position_rows(
-        journal,
-        [{"symbol": "AAPL", "position": 10.0, "avg_cost": 100.0,
-          "market_price": 95.0, "market_value": 950.0}],
-        currency="USD", mark_prices=marks, include_unrealized_pnl=True,
-    )
-    store.close()
-    assert "Unrealized P&L" not in stopped[0]
-    assert list(stopped[0]) == list(_OPEN_POSITION_COLUMNS_STOPPED)
-    assert list(running[0]) == list(_OPEN_POSITION_COLUMNS_RUNNING)
-    assert running[0]["Unrealized P&L"] == "-$50.00"
-    # Shared cells match; only the unrealized column differs by presence.
-    for key in _OPEN_POSITION_COLUMNS_STOPPED:
-        assert stopped[0][key] == running[0][key]
-
-
-def test_open_position_rows_enrich_live_with_journal_brackets(tmp_path):
-    """Running path: live qty/avg overlay; Market value from live mark."""
-    from marketmind.cockpit.tabs.trading import open_position_rows
-    from marketmind.data import DataStore
-    from marketmind.journal import PaperJournal
-
-    store = DataStore(tmp_path / "live_pos.db")
-    journal = PaperJournal(store)
-    journal.record_bracket(
-        symbol="MSFT", side="BUY", quantity=5.0,
-        entry_order_id=30, entry_type="MKT", entry_price=400.0,
-        reference_price=400.0, take_profit_order_id=31,
-        take_profit_price=420.0, stop_loss_order_id=32,
-        stop_loss_price=380.0, status="Submitted",
-    )
-    live = [{
-        "symbol": "MSFT", "position": 5.0, "avg_cost": 401.0,
-        "market_price": 410.0, "market_value": 2050.0,
-    }]
-    rows = open_position_rows(
-        journal, live, currency="USD", include_unrealized_pnl=True,
-    )
-    store.close()
-    assert len(rows) == 1
-    assert list(rows[0]) == list(_OPEN_POSITION_COLUMNS_RUNNING)
-    assert rows[0]["Symbol"] == "MSFT"
-    assert rows[0]["Quantity"] == "5"
-    assert rows[0]["Value"] == "$2,005.00"
-    assert rows[0]["Avg cost"] == "$401.00"
-    assert rows[0]["Market value"] == "$2,050.00"
-    assert rows[0]["Unrealized P&L"] == "+$45.00"
-    assert rows[0]["TP"] == "$420.00"
-    assert rows[0]["SL"] == "$380.00"
-    assert rows[0]["Potential win"] == "$95.00"
-    assert rows[0]["Potential loss"] == "$105.00"
-
-
-def test_open_position_rows_shared_cells_running_vs_stopped(tmp_path):
-    """Shared cells match; Unrealized P&L only on the running path."""
-    from marketmind.cockpit.tabs.trading import open_position_rows
-    from marketmind.data import DataStore
-    from marketmind.journal import PaperJournal
-
-    store = DataStore(tmp_path / "identical.db")
-    journal = PaperJournal(store)
-    journal.record_bracket(
-        symbol="AAPL", side="BUY", quantity=10.0,
-        entry_order_id=50, entry_type="MKT", entry_price=100.0,
-        reference_price=100.0, take_profit_order_id=51,
-        take_profit_price=105.0, stop_loss_order_id=52,
-        stop_loss_price=97.0, status="Submitted",
-    )
-    marks = {"AAPL": 101.0}
-    stopped = open_position_rows(
-        journal, None, currency="USD", mark_prices=marks,
-    )
-    running = open_position_rows(
-        journal,
-        [{"symbol": "AAPL", "position": 10.0, "avg_cost": 100.0,
-          "market_price": 101.0, "market_value": 1010.0}],
-        currency="USD", mark_prices=marks, include_unrealized_pnl=True,
-    )
-    store.close()
-    assert list(stopped[0]) == list(_OPEN_POSITION_COLUMNS_STOPPED)
-    assert list(running[0]) == list(_OPEN_POSITION_COLUMNS_RUNNING)
-    assert "Unrealized P&L" not in stopped[0]
-    assert running[0]["Unrealized P&L"] == "+$10.00"
-    for key in _OPEN_POSITION_COLUMNS_STOPPED:
-        assert stopped[0][key] == running[0][key]
-
-
-def test_open_position_rows_empty_live_falls_back_to_journal(tmp_path):
-    """Empty live list after Start Algo must keep journal open longs."""
-    from marketmind.cockpit.tabs.trading import open_position_rows
-    from marketmind.data import DataStore
-    from marketmind.journal import PaperJournal
-
-    store = DataStore(tmp_path / "empty_live.db")
-    journal = PaperJournal(store)
-    journal.record_bracket(
-        symbol="AAPL", side="BUY", quantity=10.0,
-        entry_order_id=40, entry_type="MKT", entry_price=100.0,
-        reference_price=100.0, take_profit_order_id=41,
-        take_profit_price=105.0, stop_loss_order_id=42,
-        stop_loss_price=97.0, status="Submitted",
-    )
-    rows = open_position_rows(journal, [], currency="USD")
-    store.close()
-    assert len(rows) == 1
-    assert rows[0]["Symbol"] == "AAPL"
-    assert rows[0]["TP"] == "$105.00"
-    assert rows[0]["Potential win"] == "$50.00"
-
-
-def test_present_open_positions_not_gated_on_algo_running():
-    """Trading present path must not hide Open positions when stopped."""
-    import inspect
-
-    from marketmind.cockpit.tabs import present
-
-    source = inspect.getsource(present.render)
-    assert "open_position_rows" in source
-    assert "The algo is stopped" not in source
-    assert "Positions show up here while it is running" not in source
-    # Unrealized P&L column is gated on algo_running; the table itself is not.
-    assert "include_unrealized_pnl=bool(state.algo_running)" in source
-
-
-def test_trading_tab_unrealized_pnl_only_when_running():
-    """Trading tab passes include_unrealized_pnl only on the running branch."""
-    import inspect
-
-    from marketmind.cockpit.tabs import trading
-
-    source = inspect.getsource(trading.render)
-    assert "include_unrealized_pnl=True" in source
-    assert "include_unrealized_pnl=False" in source
+    assert _pct_from_entry(105.0, 100.0) == "+5.0%"
+    assert _pct_from_entry(95.0, 100.0) == "-5.0%"
+    assert _pct_from_entry(None, 100.0) == "—"

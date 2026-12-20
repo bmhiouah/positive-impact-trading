@@ -1,6 +1,6 @@
 # Project decisions and constraints
 
-Product constraints for Positive Impact Trading. These are **Badre's stated
+Product constraints for Positive Impact Trading. These are **the operator's stated
 decisions**, not generic trading advice. Strategy, compliance, and trading code
 must follow them when they change — this file does not implement them.
 
@@ -36,14 +36,14 @@ empty.
 
 ## Operator context: France + US stocks via IBKR
 
-Badre is French and trades **US stocks through Interactive Brokers (IBKR)**.
+The lab supports French residents trading **US stocks through Interactive Brokers (IBKR)**.
 
 Therefore, when backtests and strategy logic are extended later:
 
 * Model **IBKR fees / commissions** that apply to this account and product,
   not a generic US retail fee schedule.
 * Account for **France-specific constraints** that affect a French resident
-  trading US equities (tax, reporting, product access, or other rules Badre
+  trading US equities (tax, reporting, product access, or other rules the operator
   states) — do not invent constraints that were never specified.
 * Prefer EUR account realities already visible in the paper lab (e.g. base
   currency vs USD contracts) over assumptions copied from US-only tutorials.
@@ -102,7 +102,7 @@ raise the cockpit toward this bar without breaking the pipeline priority.
 
 ## Grounding rule
 
-Every product or strategy decision must be grounded in **Badre's stated
+Every product or strategy decision must be grounded in **the operator's stated
 constraints** (this document, the README, and explicit operator input). Do not
 substitute generic trading advice, textbook defaults, or “best practice”
 playbooks when they conflict with those constraints.

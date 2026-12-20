@@ -166,7 +166,7 @@ class Universe:
         ).fetchone()[0])
 
     def ensure_from_specs(self, specs) -> List[str]:
-        """Add/activate tickers from file-driven stock specs; stamp currency.
+        """Insert missing tickers from file-driven stock specs; stamp currency.
 
         Returns the enabled ticker list (the investable universe). Does not
         deactivate cockpit-added names absent from the folder — those stay
@@ -176,7 +176,12 @@ class Universe:
         for spec in specs:
             if not getattr(spec, "enabled", True):
                 continue
-            symbol = self.add(spec.ticker)
+            symbol = normalize_symbol(spec.ticker)
+            self.conn.execute(
+                """INSERT OR IGNORE INTO instruments
+                   (symbol, added_at_utc, source) VALUES (?, ?, 'SPEC')""",
+                (symbol, datetime.now(timezone.utc).isoformat()),
+            )
             meta: Dict[str, Any] = {
                 "currency": getattr(spec, "currency", None) or "USD",
             }
@@ -185,7 +190,8 @@ class Universe:
                 meta["exchange"] = str(exchange)
             self.update_meta(symbol, **meta)
             enabled.append(symbol)
-        return enabled
+        active = set(self.symbols())
+        return [name for name in enabled if name in active]
 
     def listing_rows(self) -> Dict[str, Dict[str, Any]]:
         """``{symbol: {currency, exchange}}`` for active instruments."""
