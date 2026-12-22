@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 def load_live_specs(
     directory: Optional[Path | str] = None,
+    *, enabled_only: bool = True,
 ) -> Tuple[List[StockSpec], Dict[str, StockSpec]]:
     """Load enabled stock specs; empty list when the folder is missing."""
     root = Path(directory) if directory is not None else default_stocks_dir()
@@ -27,7 +28,7 @@ def load_live_specs(
                        root)
         return [], {}
     try:
-        specs = load_stock_specs(root, enabled_only=True)
+        specs = load_stock_specs(root, enabled_only=enabled_only)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not load stock specs from %s: %s", root, exc)
         return [], {}
@@ -65,7 +66,7 @@ def rule_and_exits(
     )
 
 
-def parameters(spec: StockSpec, entry: str) -> str:
+def parameters(spec: StockSpec, entry: str, *, automatic: bool = False) -> str:
     """Bind a human decision to the file, chosen rule and execution policy."""
     import json
     from dataclasses import asdict
@@ -74,7 +75,7 @@ def parameters(spec: StockSpec, entry: str) -> str:
     data = asdict(spec)
     data.pop("source_path")
     return json.dumps({
-        "version": 1, "file": data, "entry": entry,
+        "version": 2 if automatic else 1, "file": data, "entry": entry,
         "default_tp": config.DEFAULT_TAKE_PROFIT_PCT,
         "risk": config.RISK_FRACTION, "cap": config.MAX_POSITION_FRACTION,
         "order": "DAY limit at signal close + GTC exits",
@@ -93,13 +94,17 @@ def selected_spec(payload: str) -> StockSpec:
     return variant(StockSpec(**data["file"]), data["entry"])
 
 
-def authorized(spec: StockSpec, decision: dict | None) -> StockSpec | None:
+def authorized(spec: StockSpec, decision: dict | None, *, automatic: bool = False) -> StockSpec | None:
     if not decision or decision["decision"] != "active" or not spec.enabled:
         return None
     chosen = selected_spec(decision["parameters"])
-    if chosen.entry not in contest.ENTRIES or parameters(spec, chosen.entry) != decision["parameters"]:
+    if chosen.entry not in contest.ENTRIES:
         return None
-    return chosen
+    if parameters(spec, chosen.entry, automatic=True) == decision["parameters"]:
+        return chosen
+    if not automatic and parameters(spec, chosen.entry) == decision["parameters"]:
+        return chosen
+    return None
 
 
 def latest_bar(day, session) -> bool:

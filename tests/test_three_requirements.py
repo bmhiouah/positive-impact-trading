@@ -210,8 +210,8 @@ def lab(tmp_path, monkeypatch, request):
     runner._store.close()
 
 
-def _decide_strategy(runner, action="active", entry="m12"):
-    payload = parameters(runner._specs_by_ticker["AAA"], entry)
+def _decide_strategy(runner, action="active", entry="m12", *, automatic=False):
+    payload = parameters(runner._specs_by_ticker["AAA"], entry, automatic=automatic)
     return runner.journal.decide_strategy("AAA", action, payload, "Reviewed daily replay")
 
 
@@ -254,6 +254,27 @@ def test_decide_proposes_only_after_individual_activation(lab):
     assert prop["quantity"] >= 1 and prop["rationale"] and prop["rank"] == 1
     assert prop["target_price"] == round(prop["entry_ref"] * 1.05, 2)
     runner.adapter.submit_order.assert_not_called()
+
+
+def test_automatic_strategy_waits_for_price_then_submits_once(lab):
+    runner, session, view = lab
+    _decide_strategy(runner, entry="m6", automatic=True)
+    idea, _ = runner._candidate("AAA", session, view)
+    quote = {"symbol": "AAA", "currency": "USD", "ask": idea["entry_ref"] + 1,
+             "timestamp_utc": datetime.now(timezone.utc)}
+    runner.adapter.request_market_data.return_value = quote
+    runner.adapter.submit_order.side_effect = _accept
+    first = runner._decide(view, session)
+    assert first["proposed"] == 1 and first["submitted"] == 0
+    assert first["waiting"] == "entry conditions"
+    runner.adapter.submit_order.assert_not_called()
+    quote["ask"] = idea["entry_ref"]
+    result = runner._decide(view, session)
+    assert result["submitted"] == 1
+    receipt, = runner.journal.propositions()
+    assert receipt["status"] == "submitted" and receipt["note"] == "Activated strategy"
+    assert runner._decide(view, session)["submitted"] == 0
+    runner.adapter.submit_order.assert_called_once()
 
 
 @pytest.mark.parametrize("action", ["paused", "excluded"])

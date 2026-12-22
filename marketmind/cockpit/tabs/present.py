@@ -1,4 +1,4 @@
-"""Trading — paper runner controls, a single portfolio observation and approvals."""
+"""Trading — strategy selection, automatic paper entries and portfolio controls."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import streamlit as st
 from marketmind import config
 from marketmind.cockpit import theme
 from marketmind.cockpit.state import refresh_snapshot, start_algo, stop_algo
+from marketmind.cockpit.tabs import recommendations
 from marketmind.cockpit.tabs.trading import (
     _render_allocation, _render_propositions, open_position_rows, render_alerts,
 )
@@ -40,12 +41,13 @@ def _portfolio_cards(view):
     currency = snap.currency
     positions = view.positions
     count = "—" if positions is None else str(len(positions))
+    gross = positions is None or any(p["position"] < 0 for p in positions)
     theme.card_row([
         theme.card("Net liquidation", theme.money(snap.net_liquidation, currency),
                    f"{currency} · account base"),
         theme.card("Cash", "—" if view.legacy else theme.money(snap.total_cash_value, currency),
                    "Cash detail unavailable" if view.legacy else "IBKR total cash"),
-        theme.card("Long equity", theme.money(snap.gross_position_value, currency),
+        theme.card("Gross exposure" if gross else "Long equity", theme.money(snap.gross_position_value, currency),
                    "Broker gross value"),
         theme.card("Positions", count,
                    "Details unavailable" if positions is None else "At snapshot time"),
@@ -53,15 +55,18 @@ def _portfolio_cards(view):
 
 
 def render(store, state, journal, view):
-    theme.heading("Trading", "Only individually approved buys can reach the paper account.")
+    theme.heading("Trading", "Activate a strategy per stock to automate paper trading while the algo runs.")
     _controls(state)
+    render_alerts(journal, view)
+    recommendations.render(store, journal)
     if view:
         _portfolio_cards(view)
+        if view.positions is not None:
+            _render_allocation(view)
     else:
         theme.empty("No portfolio reading yet", "Read the account or start the paper runner.")
 
-    ambiguous = render_alerts(journal, view)
-    _render_propositions(state, journal, view, ambiguous)
+    _render_propositions(journal)
     if checks := (state.algo_last_result or {}).get("checks"):
         with st.expander("Last signal checks"):
             st.dataframe([{"Symbol": s, "Reason": reason} for s, reason in checks.items()],
@@ -72,7 +77,6 @@ def render(store, state, journal, view):
         if view.positions:
             st.dataframe(open_position_rows(view), hide_index=True, width="stretch", placeholder="—")
             st.caption("Profit and loss at stop or target assumes a fill at that price before fees.")
-        _render_allocation(view)
     else:
         st.caption("Holdings and allocation are unknown. Journal orders cannot confirm a position.")
 

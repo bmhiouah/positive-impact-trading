@@ -16,7 +16,7 @@ from itertools import groupby, product
 import numpy as np
 
 from marketmind import contest
-from marketmind.backtest.daily import DailyPortfolio, SignalSeries
+from marketmind.backtest.daily import DailyPortfolio, SignalSeries, equity_metrics
 from marketmind.live_specs import variant
 from marketmind.stock_specs.loader import StockSpec
 
@@ -52,6 +52,8 @@ class Performance:
     entries: int
     exits: int
     fees: float
+    volatility: float = 0.0
+    sharpe: float | None = None
 
     @property
     def adjusted(self):
@@ -180,12 +182,9 @@ def _calendar(book, as_of):
 
 
 def _performance(values, entries, exits, fees):
-    high = values[0]
-    drawdown = 0.0
-    for value in values:
-        high = max(high, value)
-        drawdown = max(drawdown, 1 - value / high)
-    return Performance(values[-1] / values[0] - 1, drawdown, entries, exits, fees)
+    metrics = equity_metrics(values)
+    return Performance(metrics["return"], metrics["drawdown"], entries, exits, fees,
+                       metrics["volatility"], metrics["sharpe"])
 
 
 def _choose(method, scores, start, end, positive_only):
@@ -212,7 +211,7 @@ class _Experiment:
     def __init__(self, book, spec, entries, as_of, positive_only, local_fee):
         if not spec.enabled:
             raise StudyUnavailable("This stock file is disabled.")
-        if spec.currency != "USD" and (local_fee is None or not math.isfinite(local_fee) or local_fee <= 0):
+        if spec.currency != "USD" and (local_fee is None or not math.isfinite(local_fee) or local_fee < 0):
             raise StudyUnavailable(f"Enter an estimated fee per fill in {spec.currency} to compare after costs.")
         self.fee = local_fee or 0.0
         self.spec = spec
@@ -298,9 +297,8 @@ class _Experiment:
 
 def _merit(result):
     p = result.performance
-    # Prefer repeat observations. With sparse fills, show the strongest
-    # observed experiment as exploratory and decline a recommendation in UI.
-    return (p.entries >= 3, p.entries > 0, p.adjusted, -p.drawdown, result.positive_months)
+    # Optimize development return. Sparse fills are flagged in the evidence.
+    return (p.entries > 0, p.net, -p.drawdown, p.entries, result.positive_months)
 
 
 def run_walk_forward(book: dict | None, spec: StockSpec, *, as_of: date,

@@ -93,15 +93,15 @@ def test_legacy_totals_and_orders_stay_separate_across_navigation(lab):
     assert not app.get("plotly_chart")
     assert not any("Market value" in table.value for table in app.dataframe)
     assert any("Reconcile" in ex.label and "OLD" in ex.label for ex in app.expander)
-    for key in ("start_algo", "stop_algo", "trading_read_account", f"approve_{pid}"):
+    for key in ("start_algo", "stop_algo", "trading_read_account"):
         assert app.button(key=key).disabled
-    app.button(key=f"reject_{pid}").click().run()
-    assert journal.get_proposition(pid)["status"] == "discarded"
+    assert not any(b.key in {f"approve_{pid}", f"reject_{pid}"} for b in app.button)
+    assert journal.get_proposition(pid)["status"] == "pending"
     _visit(app, "Strategies")
     assert app.button(key="sync_ibkr").disabled
     assert "0 strategies active" in _text(app)
     _visit(app, "Journal")
-    assert any("discarded" in d.value["Status"].tolist()
+    assert any("pending" in d.value["Status"].tolist()
                for d in app.dataframe if "Status" in d.value)
     assert not journal.decisions()
     _visit(app, "Trading")
@@ -111,8 +111,62 @@ def test_legacy_totals_and_orders_stay_separate_across_navigation(lab):
     journal.record_portfolio(current)
     app.run()
     assert "reported no positions" in _text(app)
-    assert not app.get("plotly_chart")
+    assert "100% cash" in _text(app)
+    pie = json.loads(app.get("plotly_chart")[0].proto.spec)["data"][0]
+    assert pie["labels"] == ["Cash"] and pie["values"] == [10_000]
     assert len(journal.open_trades()) == 1
+
+
+def test_only_reconciled_cash_gets_a_full_ring(lab):
+    _, journal = lab
+    view = _view()
+    view.snapshot.total_cash_value = 9990
+    view.snapshot.accrued_cash = 10
+    journal.record_portfolio(view)
+    app = _app()
+    assert not app.exception and "100% cash including accrued amounts" in _text(app)
+    assert json.loads(app.get("plotly_chart")[0].proto.spec)["data"][0]["values"] == [10_000]
+    for holdings, gross, cash, net in [
+        (None, 0, 9990, 10000), ([], 1, 9990, 10000),
+        ([], 0, 5000, 10000), ([], 0, 0, 0),
+    ]:
+        view.positions = holdings
+        view.snapshot.gross_position_value = gross
+        view.snapshot.total_cash_value = cash
+        view.snapshot.net_liquidation = net
+        journal.record_portfolio(view)
+        app.run()
+        assert not app.exception and "100% cash" not in _text(app)
+        assert not app.get("plotly_chart")
+
+
+def test_short_is_signed_and_never_treated_as_cash_or_authorized(lab):
+    _, journal = lab
+    view = _view()
+    view.snapshot.gross_position_value = 160
+    view.snapshot.total_cash_value = 10155
+    view.snapshot.accrued_cash = 5
+    view.snapshot.exchange_rates = {"USD": 0.8}
+    view.positions = [{"symbol": "AAA", "currency": "USD", "con_id": 10,
+                       "position": -2, "avg_cost": 95, "market_value": -200}]
+    journal.record_portfolio(view)
+    app = _app()
+    assert not app.exception
+    assert "Gross exposure" in _text(app) and "Long equity" not in _text(app)
+    assert "Short position reported by IBKR · AAA -2" in _text(app)
+    assert view.size("USD", 100, 95) == 0
+    chart = json.loads(app.get("plotly_chart")[0].proto.spec)["data"][0]
+    assert chart["type"] == "bar" and chart["x"] == [10160, -160]
+    assert chart["y"] == ["Cash & accruals", "AAA · short"]
+    pos = next(d.value for d in app.dataframe if "Market value" in d.value).iloc[0]
+    assert (pos["Side"], pos["Qty"], pos["Market value"]) == ("Short", -2, -200)
+    for rate, value in [(None, -200), (0.8, 200), (0.8, -170)]:
+        view.snapshot.exchange_rates = {"USD": rate} if rate else {}
+        view.positions[0]["market_value"] = value
+        journal.record_portfolio(view)
+        app.run()
+        assert not app.exception and not app.get("plotly_chart")
+        assert "AAA -2" in _text(app) and "100% cash" not in _text(app)
 
 
 def test_positions_fx_protections_and_read_failure(lab):
@@ -162,6 +216,7 @@ def test_replay_then_explicit_decisions_persist_without_autoactivation(lab):
     app = _app()
     _visit(app, "Strategies")
     assert "enabled stock file" in _text(app)
+    app.segmented_control(key="research_view").set_value("Single rules").run()
     assert len(next(d.value for d in app.dataframe if "Worst trade" in d.value)) == 6
     app.selectbox(key="study_rule_AAA").set_value("m12").run()
     assert any("Replay simulated" in ex.label for ex in app.expander)
@@ -186,10 +241,10 @@ def test_replay_then_explicit_decisions_persist_without_autoactivation(lab):
     assert journal.decision("AAA")["decision"] == "excluded"
 
 
-def test_only_the_selected_proposal_reaches_a_fake_runner(lab, monkeypatch):
+def test_trading_signals_are_read_only_and_uncertain_sends_are_visible(lab, monkeypatch):
     _, journal = lab
     spec = load_live_specs()[1]["AAA"]
-    decision_id = journal.decide_strategy("AAA", "active", parameters(spec, "m12"), "Test")
+    decision_id = journal.decide_strategy("AAA", "active", parameters(spec, "m12", automatic=True), "Test")
     pid = _proposal(journal, decision_id)
     view = _view()
     view.snapshot.exchange_rates = {"USD": 0.8}
@@ -202,16 +257,13 @@ def test_only_the_selected_proposal_reaches_a_fake_runner(lab, monkeypatch):
     app = _app()
     app.session_state["cockpit_state"] = CockpitState(algo_runner=runner)
     app.run()
-    assert app.button(key=f"approve_{pid}").disabled
-    assert not any("approve all" in b.label.lower() for b in app.button)
-    # Only the simulated runner receives the click. All broker methods stay forbidden.
+    assert not any(b.key in {f"approve_{pid}", f"reject_{pid}"} for b in app.button)
+    assert any("Awaiting execution conditions" in d.value["Status"].tolist()
+               for d in app.dataframe if "Status" in d.value)
     monkeypatch.setattr(config, "AUDIT_MODE", False)
     app.run()
-    assert not app.button(key=f"approve_{pid}").disabled
-    app.button(key=f"approve_{pid}").click().run()
     assert not app.exception
-    runner.approve_proposition.assert_called_once_with(pid)
-    assert "Simulated refusal" in _text(app)
+    runner.approve_proposition.assert_not_called()
     assert not journal.orders()
     # Simulate a crash after the durable reservation. The next render must
     # surface the reference and must never offer a second submission.
@@ -220,7 +272,7 @@ def test_only_the_selected_proposal_reaches_a_fake_runner(lab, monkeypatch):
     assert not app.exception
     assert journal.get_proposition(pid)["order_ref"] in _text(app)
     assert not any(b.key == f"approve_{pid}" for b in app.button)
-    runner.approve_proposition.assert_called_once_with(pid)
+    runner.approve_proposition.assert_not_called()
 
 
 def _selection_lab(store):
@@ -272,6 +324,46 @@ def test_walk_forward_exploration_and_review_never_activate(lab):
     assert not journal.decisions() and not journal.propositions() and not journal.orders()
 
 
+def test_overview_compares_every_horizon_and_selection_method(lab):
+    store, journal = lab
+    _selection_lab(store)
+    app = _app()
+    _visit(app, "Strategies")
+    assert app.segmented_control(key="research_view").value == "Overview"
+    app.selectbox(key="ranking_horizon").set_value("All horizons").run()
+    assert not app.exception
+    ranked = next(d.value for d in app.dataframe if "Horizon" in d.value)
+    assert len(ranked) == 30 and ranked.Horizon.nunique() == 5 and ranked.Rule.nunique() == 6
+    assert {"Return %", "Max drawdown %", "Volatility %", "Sharpe"} <= set(ranked.columns)
+    assert ranked.loc[ranked.Trades > 0, "Return %"].is_monotonic_decreasing
+    methods = next(d.value for d in app.dataframe if "Frozen leader" in d.value)
+    assert len(methods) == 18 and methods["Frozen leader"].sum() == 1
+    next(button for button in app.button if button.label == "Review in Trading").click().run()
+    assert not app.exception and app.segmented_control(key="mode").value == "Trading"
+    assert "Global ranking" in _text(app)
+    assert not journal.decisions() and not journal.orders()
+
+
+def test_trading_selects_strategy_with_research_reason_and_can_pause(lab):
+    store, journal = lab
+    _selection_lab(store)
+    app = _app()
+    frame = next(d.value for d in app.dataframe if "Research evidence" in d.value)
+    assert frame["Stock"].tolist() == ["AAA"]
+    assert "Walk-forward" in frame["Research evidence"].iloc[0]
+    assert not journal.decisions()
+    app.selectbox(key="trading_strategy_AAA").set_value("m6").run()
+    app.button(key="trading_activate_AAA").click().run()
+    assert not app.exception
+    decision = journal.decision("AAA")
+    payload = json.loads(decision["parameters"])
+    assert decision["decision"] == "active" and payload["entry"] == "m6" and payload["version"] == 2
+    assert "simulated trades" in decision["reason"]
+    assert not journal.propositions() and not journal.orders()
+    app.button(key="trading_pause_AAA").click().run()
+    assert not app.exception and journal.decision("AAA")["decision"] == "paused"
+
+
 def test_walk_forward_respects_missing_data_pause_and_impact(lab):
     store, journal = lab
     app = _app()
@@ -315,3 +407,86 @@ def test_desktop_handover_preserves_paper_journal_and_locks_gateway(lab, monkeyp
     _visit(app, "Trading")
     assert not app.button(key="start_algo").disabled
     assert "€10,000.00" in _text(app)
+
+
+def test_paper_buttons_read_start_stop_sync_and_retry(lab, monkeypatch):
+    """Exercise every connection control on the real pages without a socket."""
+    _, journal = lab
+    monkeypatch.setattr(config, "AUDIT_MODE", False)
+    monkeypatch.delenv("PIT_PREVIOUS_COCKPIT_PID", raising=False)
+    adapter = Mock()
+    adapter.connect.side_effect = [ConnectionRefusedError("Connection refused"), None, None]
+    adapter.get_portfolio.side_effect = _view
+    monkeypatch.setattr("marketmind.broker.IBKRAdapter", lambda: adapter)
+    runner = Mock()
+    runner.start.return_value = {"account": "DU_TEST", "server_version": 151}
+    runner.is_running.return_value = runner.is_connected.return_value = True
+    runner.last_error, runner.last_result = None, {}
+    runner.cycle_count, runner.last_cycle_at = 1, None
+    runner.adapter.connection_info = None
+    monkeypatch.setattr("marketmind.cockpit.state.LiveTradingRunner", lambda **kw: runner)
+    sync = Mock(return_value={"ok": 1, "symbols": 1, "at": "2026-01-01", "bars": 1})
+    monkeypatch.setattr("marketmind.market_data.MarketDataService.sync", sync)
+    app = _app()
+
+    def check_controls(running):
+        assert not app.exception
+        assert app.button(key="stop_algo").disabled is not running
+        for key in ("start_algo", "trading_read_account"):
+            assert app.button(key=key).disabled is running
+
+    check_controls(False)
+    app.button(key="trading_read_account").click().run()
+    check_controls(False)
+    assert app.error
+    app.button(key="trading_read_account").click().run()
+    assert not app.error and journal.portfolio().recent
+    assert adapter.disconnect.call_count == 2
+    app.button(key="start_algo").click().run()
+    check_controls(True)
+    runner.start.assert_called_once()
+    _visit(app, "Strategies")
+    assert not app.button(key="sync_ibkr").disabled
+    runner.sync_research_data.return_value = sync.return_value
+    app.button(key="sync_ibkr").click().run()
+    assert not app.exception
+    runner.sync_research_data.assert_called_once_with(None)
+    _visit(app, "Trading")
+    app.button(key="stop_algo").click().run()
+    runner.stop.assert_called_once()
+    check_controls(False)
+    _visit(app, "Strategies")
+    assert not app.button(key="sync_ibkr").disabled
+    app.button(key="sync_ibkr").click().run()
+    assert not app.exception and not app.error
+    sync.assert_called_once()
+    assert adapter.disconnect.call_count == 3
+    _visit(app, "Journal")
+    assert app.get("download_button")
+    assert not journal.propositions() and not journal.orders()
+
+
+def test_ticker_and_verified_impact_buttons(lab):
+    store, journal = lab
+    app = _app()
+    _visit(app, "Strategies")
+    app.segmented_control(key="research_view").set_value("Single rules").run()
+
+    def click(label):
+        next(b for b in app.button if b.label == label).click().run()
+        assert not app.exception
+
+    next(t for t in app.text_input if t.label == "Verified sector").set_value("Technology")
+    next(n for n in app.number_input if n.label.startswith("Debt /")).set_value(12.5)
+    click("Save verified inputs")
+    assert store.get_fundamental_data("AAA").debt_to_market_cap == 0.125
+    next(t for t in app.text_input if t.label == "Add a ticker").set_value("ZZZ")
+    click("Add to universe")
+    assert "ZZZ" in app.selectbox(key="pause_symbol").options
+    app.selectbox(key="pause_symbol").set_value("ZZZ").run()
+    click("Pause")
+    assert "ZZZ" not in app.selectbox(key="pause_symbol").options
+    app.selectbox(key="reactivate_symbol").set_value("ZZZ").run()
+    click("Reactivate")
+    assert "ZZZ" in app.selectbox(key="pause_symbol").options
+    assert not journal.decisions() and not journal.orders()

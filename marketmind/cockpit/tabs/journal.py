@@ -67,7 +67,7 @@ def decisions(journal):
             choice = st.selectbox("Decision ID", list(options), key="decision_details")
             st.json(json.loads(options[choice]["parameters"]))
 
-    theme.section("Order proposals", "Approvals, refusals and expiry")
+    theme.section("Order signals", "Dispatch reservations, submissions and expiry")
     _table([{
         "ID": p["id"], "Session (NY)": p["session_date"], "Symbol": p["symbol"],
         "Status": p["status"], "Decision ID": p["decision_id"], "Rule": p["strategy_key"],

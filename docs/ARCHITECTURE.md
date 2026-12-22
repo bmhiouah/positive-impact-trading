@@ -84,9 +84,11 @@ graceful `IB.disconnect()` releases client id 1.
 
 ## Lifecycle — pressing Start Algo
 
-Semi-manual entries: the runner **proposes** ranked buys with TP+SL into
-`paper_propositions`. The cockpit **Review gate** (Approve / Discard) is the
-only path that may call `submit_order`. GTC stop and target orders stay active. Signal reversals and holding limits raise alerts for manual review.
+Trading displays research-backed recommendations. The operator activates a rule
+per ticker. The runner records ranked eligible signals in `paper_propositions`,
+rechecks authorization and reserves each entry before submitting its bracket.
+GTC stop and target orders stay active. Signal reversals and holding limits
+raise alerts for manual review.
 
 ```mermaid
 flowchart TD
@@ -100,11 +102,11 @@ flowchart TD
     H --> I[cycle: account snapshot -> record journal]
     I --> J[_maybe_sync_data / gap-fill over the SAME session]
     J --> K[check existing protections and trailing stops]
-    K --> L[propose enabled human-selected entries with TP+SL]
-    L --> M[paper_propositions pending — NO IB submit]
-    M --> N{cockpit Review gate}
-    N -- Discard --> O[journal discarded — no IB]
-    N -- Approve --> P[recheck account, session, prices, exposure, impact and reserve once]
+    K --> L[record enabled human-selected entries with TP+SL]
+    L --> M[paper_propositions pending]
+    M --> N{Automatic strategy authorized?}
+    N -- No --> O[wait for valid authorization]
+    N -- Yes --> P[recheck account, session, prices, exposure, impact and reserve once]
     P --> Q[3-leg bracket: DAY buy limit + GTC TP and SL]
     Q --> R[PaperJournal.record_bracket]
     R --> I

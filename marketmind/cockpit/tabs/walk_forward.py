@@ -110,6 +110,7 @@ def _metrics(result, currency):
     p = result.performance
     return {
         "Net %": round(p.net * 100, 3), "Max drawdown %": round(p.drawdown * 100, 3),
+        "Volatility %": round(p.volatility * 100, 3), "Sharpe": p.sharpe,
         "Net − DD (pp)": round(p.adjusted * 100, 3), "Entries": p.entries, "Exits": p.exits,
         f"Fees {currency}": round(p.fees, 2),
         "Up months": f"{result.positive_months} / {len(result.month_ends)}",
@@ -190,9 +191,8 @@ def _development(study, method, spec):
         f"{best.net:+.2%} net return, {best.drawdown:.2%} drawdown and {best.entries} entries. "
         f"It was frozen on {leader.end}.",
         caption="Development leader · ranking window / review interval")
-    st.caption("Methods with at least three entries rank first, then those with any entry. "
-               "Within each group, maximize net return minus drawdown. Ties favor less drawdown, "
-               "more positive months, then the shorter lookback and review. Small samples can mislead.")
+    st.caption("Methods with entries rank by highest return, then smaller drawdown and more entries. "
+               "Small samples can mislead.")
     lines = [("Selected", selected, theme.BRAND)]
     if method != leader.method:
         lines.append(("Leader", leader, theme.AMBER))
@@ -205,6 +205,23 @@ def _development(study, method, spec):
         st.dataframe(rows, hide_index=True, width="stretch")
         st.caption("Lookback and review are in calendar months. DD means maximum drawdown.")
     _drill(selected, spec.currency, "development")
+
+
+def validation_evidence(study):
+    """Apply the same evidence criteria in research and Trading."""
+    lead = study.leader.performance
+    p = study.validation.performance
+    advantage = p.net - study.validation_baseline.performance.net
+    evidence = []
+    if lead.entries < 3 or p.entries < 3:
+        evidence.append("Fewer than three entries in at least one period.")
+    if lead.adjusted <= 0:
+        evidence.append("Drawdown absorbed the development gain.")
+    if p.net <= 0:
+        evidence.append("The reserved year had no positive return.")
+    if advantage <= 0:
+        evidence.append("The frozen method did not beat the fixed rule on return.")
+    return advantage, evidence
 
 
 def _validation(study, spec):
@@ -223,21 +240,10 @@ def _validation(study, spec):
     st.dataframe([{"Account": label, **_metrics(r, spec.currency)}
                   for label, r in (("Frozen", result), (f"Fixed {spec.entry}", baseline))],
                  width="stretch", hide_index=True, placeholder="—")
-    lead = study.leader.performance
-    p = result.performance
-    advantage = p.adjusted - baseline.performance.adjusted
-    evidence = []
-    if lead.entries < 3 or p.entries < 3:
-        evidence.append("Fewer than three entries in at least one period.")
-    if lead.adjusted <= 0:
-        evidence.append("Drawdown absorbed the development gain.")
-    if p.net <= 0:
-        evidence.append("The reserved year had no positive return.")
-    if advantage <= 0:
-        evidence.append("The frozen method did not beat the fixed rule after the drawdown penalty.")
+    advantage, evidence = validation_evidence(study)
     theme.callout(
         f"<b>{advantage * 100:+.2f} percentage points</b> versus fixed {spec.entry} "
-        "on net return minus maximum drawdown. " + " ".join(evidence),
+        "on net return. " + " ".join(evidence),
         caption="Limited support for switching" if evidence else "Method to consider for review",
         tone="warn" if evidence else "info",
     )
@@ -256,7 +262,7 @@ def _validation(study, spec):
     theme.callout(
         f"<b>{theme.esc(spec.ticker)} · {entry} · {contest.ENTRY_NAMES[entry]}</b> scored {c.score:+.2%} "
         f"from {c.training_start} through {c.decision_day}. {c.reason}. "
-        "A separate signal and individual approval are needed for any paper entry.",
+        "An activated rule still requires a current entry signal and valid risk checks.",
         caption="Exploratory selection · no activation recommendation" if evidence else "Consider for manual review",
         tone="warn" if evidence else "info")
     st.button(f"Review {spec.ticker} · {entry} in Single rules", key="wf_replay",

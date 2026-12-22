@@ -94,7 +94,7 @@ def _volume_chart(series: List[Dict[str, Any]]) -> go.Figure:
 def _render_sync(state) -> None:
     left, right = st.columns([1, 3])
     with left:
-        if st.button("Sync from IBKR", disabled=config.gateway_blocked() or state.algo_running,
+        if st.button("Update data & backtests", disabled=config.gateway_blocked() or (state.algo_running and not state.ibkr_connected),
                      type="primary", width="stretch", key="sync_ibkr"):
             with st.spinner("One connection: contracts → daily bars → quotes…"):
                 sync_data()
@@ -104,11 +104,6 @@ def _render_sync(state) -> None:
             st.caption("Audit mode uses only the copied price history.")
         elif state.sync_error:
             st.error(state.sync_error)
-        elif state.algo_running:
-            st.caption(
-                "The algo owns the only IBKR session right now. It refreshes "
-                "the data itself on its first cycle. Stop it to sync manually."
-            )
         elif state.last_sync:
             result = state.last_sync
             st.caption(
@@ -116,10 +111,16 @@ def _render_sync(state) -> None:
                 f"{result['bars']:,} bars ingested · "
                 f"{str(result['at'])[:19].replace('T', ' ')} UTC"
             )
+            failures = [row["symbol"] for row in result.get("results", []) if row["status"] != "ok"]
+            if failures:
+                st.warning("Daily history could not be refreshed for " + ", ".join(failures)
+                           + ". Their previous bars remain available for research.")
+        elif state.algo_running:
+            st.caption("Updates use the running algo's existing Gateway session.")
         else:
             st.caption(
-                f"Pulls {config.HISTORY_DURATION} of {config.HISTORY_BAR_SIZE} "
-                "bars, contract metadata and delayed quotes for every active "
+                f"Updates {config.HISTORY_BAR_SIZE} bars since the last sync (up to {config.HISTORY_DURATION} on first sync), "
+                "contract metadata and delayed quotes for every active "
                 "ticker, using the single client-id-1 session."
             )
 

@@ -521,3 +521,26 @@ def test_previous_cockpit_blocks_second_gateway_before_connect(monkeypatch):
     monkeypatch.setenv("PIT_PREVIOUS_COCKPIT_PID", "12345")
     assert not config.gateway_blocked()
     os.kill.assert_called_once_with(12345, 0)
+
+
+def test_api_short_verified_against_same_account_and_mark(account_adapter, ib_loop):
+    adapter, ib = account_adapter
+    ib.wrapper.startReq = AsyncMock(return_value=[])
+    contract = SimpleNamespace(symbol="AAA", conId=1234, secType="STK", currency="USD")
+    pos = SimpleNamespace(account=adapter.account, contract=contract, position=-2, avgCost=95)
+    other = SimpleNamespace(account="DU_OTHER", contract=contract, position=15)
+    mark = SimpleNamespace(account=adapter.account, contract=contract, position=-2, marketValue=-200)
+    ib.portfolio.return_value = [mark, other]
+    ib.reqPositionsAsync = AsyncMock(side_effect=[[pos, other], [], [other]])
+    ib.reqAllOpenOrdersAsync = AsyncMock(return_value=[])
+    ib.openTrades.return_value = []
+    view = ib_loop.run_until_complete(adapter._portfolio_on_loop())
+    ib.reqPositionsAsync.assert_awaited_once()
+    position, = view.positions
+    assert (position["symbol"], position["position"], position["market_value"]) == ("AAA", -2, -200)
+    assert view.issues() and view.size("USD", 100, 90) == 0
+    mismatch = ib_loop.run_until_complete(adapter._portfolio_on_loop())
+    assert mismatch.positions is None and "disagree" in mismatch.error
+    ib.portfolio.return_value = [other]
+    flat = ib_loop.run_until_complete(adapter._portfolio_on_loop())
+    assert flat.positions == [] and not flat.error

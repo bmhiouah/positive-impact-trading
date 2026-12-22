@@ -1,16 +1,14 @@
-"""Presentation helpers for the recorded broker view and human approval."""
+"""Presentation helpers for the recorded broker view and automatic entries."""
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional
 
 import plotly.graph_objects as go
 import streamlit as st
 
-from marketmind import config, momentum
 from marketmind.cockpit import theme
-from marketmind.cockpit.state import get_market
-from marketmind.journal import bracket_levels
 from marketmind.live_specs import authorized, load_live_specs
 from marketmind.portfolio import Portfolio
 
@@ -68,7 +66,7 @@ def _allocation_figure(
         )]
     )
     total = sum(values)
-    theme.style_figure(fig, height=320)
+    theme.style_figure(fig, height=270)
     fig.update_layout(
         showlegend=False,
         xaxis=dict(visible=False), yaxis=dict(visible=False),
@@ -85,24 +83,83 @@ def _allocation_figure(
     return fig
 
 
-def _render_allocation(view: Portfolio) -> None:
-    """A per-stock split is meaningful only when the account total reconciles."""
+def _composition(view: Portfolio):
+    """Chart the snapshot independently of whether it is eligible for trading."""
     snap = view.snapshot
-    if view.issues() or snap.net_liquidation <= 0:
-        st.caption("Allocation unavailable until IBKR totals and position values reconcile.")
-        return
+    if view.legacy or view.error or view.positions is None:
+        return None
+    net, gross = snap.net_liquidation, snap.gross_position_value
+    cash, accrual = snap.total_cash_value, snap.accrued_cash
+    if not all(map(math.isfinite, (net, gross, cash, accrual))) or gross < 0:
+        return None
     if not view.positions:
-        st.caption("The broker reported no positions at this reading.")
+        if gross != 0 or net <= 0 or cash <= 0 or not math.isclose(cash + accrual, net, abs_tol=.01):
+            return None
+        return _allocation_figure([], cash=net, currency=snap.currency,
+                                  cash_label="Cash & accruals" if accrual else "Cash")
+
+    marks = []
+    for row in view.positions:
+        rate = snap.rate(row.get("currency"))
+        qty, amount = row.get("position"), row.get("market_value")
+        if (not rate or not qty or not amount or not math.isfinite(qty)
+                or not math.isfinite(amount) or (qty < 0) != (amount < 0)
+                or row.get("sec_type", "STK") != "STK"):
+            return None
+        marks.append(amount * rate)
+    if not math.isclose(sum(map(abs, marks)), gross, abs_tol=.01):
+        return None
+    if min(marks) > 0 and net >= gross:
+        return _allocation_figure(view.converted(), cash=net - gross, currency=snap.currency,
+                                  cash_label="Cash & other")
+
+    # Pie slices cannot represent liabilities. Keep the signed broker marks
+    # out of the long-only sizing and approval path.
+    if not math.isclose(cash + accrual + sum(marks), net, abs_tol=.01):
+        return None
+    labels = ["Cash & accruals" if accrual else "Cash"]
+    labels += [f"{p['symbol']} · {'short' if p['position'] < 0 else 'long'}" for p in view.positions]
+    values = [cash + accrual, *marks]
+    colors = [theme.DOWN if v < 0 else theme.EQUITY for v in values]
+    if values[0] >= 0:
+        colors[0] = theme.CASH
+    fig = go.Figure(go.Bar(
+        x=values, y=labels, orientation="h", marker_color=colors,
+        text=[theme.money(v, snap.currency, signed=True) for v in values],
+        textposition="auto", cliponaxis=False,
+        hovertemplate="<b>%{y}</b><br>%{text}<extra></extra>",
+    ))
+    theme.style_figure(fig, height=max(190, len(values) * 48 + 60))
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    fig.update_xaxes(zeroline=True, zerolinecolor=theme.INK, tickformat="~s", automargin=True)
+    return fig
+
+
+def _render_allocation(view: Portfolio) -> None:
+    snap = view.snapshot
+    fig = _composition(view)
+    if fig is None:
+        if view.positions == [] and snap.gross_position_value == 0 and snap.net_liquidation == 0:
+            st.caption("No positions or positive net balance to allocate.")
+        else:
+            st.caption("Allocation unavailable until account totals, positions and FX rates reconcile.")
         return
-    residual = snap.net_liquidation - snap.gross_position_value
-    fig = _allocation_figure(view.converted(), cash=residual, currency=snap.currency,
-                             cash_label="Cash & other")
-    with st.expander(f"Allocation by stock · {snap.currency}", expanded=True):
+    with st.expander(f"Portfolio composition · {snap.currency}", expanded=True):
+        if not view.recent:
+            st.caption(f"Last recorded allocation · {snap.timestamp_utc:%Y-%m-%d %H:%M UTC}")
+        if not view.positions:
+            st.caption("IBKR reported no positions · 100% cash"
+                       + (" including accrued amounts." if snap.accrued_cash else "."))
+        elif fig.data[0].type == "bar":
+            st.caption("Negative bars reduce net value. All amounts use the account currency.")
         st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
         rates = snap.exchange_rates
         fx = ", ".join(f"1 {k} = {rates[k]:g} {snap.currency}" for k in
                        sorted({p['currency'] for p in view.positions} - {snap.currency}))
-        st.caption("Cash & other includes accrued amounts. " + fx)
+        if view.positions:
+            note = "Cash & other includes accrued amounts. " if fig.data[0].type == "pie" else ""
+            if note or fx:
+                st.caption(note + fx)
 
 
 def open_position_rows(view: Portfolio) -> list[dict]:
@@ -115,7 +172,8 @@ def open_position_rows(view: Portfolio) -> list[dict]:
         avg = p.get("avg_cost")
         qty = p["position"]
         rows.append({
-            "Symbol": p["symbol"], "Qty": qty, "Currency": p.get("currency"),
+            "Symbol": p["symbol"], "Side": "Short" if qty < 0 else "Long",
+            "Qty": qty, "Currency": p.get("currency"),
             "Market value": p.get("market_value"), "Avg cost": avg,
             "Unrealized P&L": p.get("unrealized_pnl"),
             "Stop": stop, "Target": target,
@@ -132,93 +190,30 @@ def _pct_from_entry(level, entry):
     return f"{100 * (level / entry - 1):+.1f}%"
 
 
-def _approval_block(prop, state, journal, view, spec, ambiguous):
-    try:
-        bracket_levels(prop)
-    except ValueError:
-        return "A valid stop and take-profit are both required."
-    if not prop["decision_id"] or not prop["currency"]:
-        return "Legacy idea · no recorded strategy authorization. Review a new signal in Strategies."
-    session = momentum.session_day()
-    if prop["session_date"] != session.isoformat() or session.weekday() >= 5:
-        return "Outside the proposed New York session."
-    decision = journal.decision(prop["symbol"])
-    if (not spec or not authorized(spec, decision) or prop["decision_id"] != decision["id"]
-            or prop["symbol"] not in get_market().universe.symbols()):
-        return "Strategy or ticker authorization changed."
-    if spec.currency != prop["currency"]:
-        return "Check contract currency."
-    if prop["compliance_ok"] != 1:
-        return prop["compliance_note"] or "Impact check failed."
-    if ambiguous:
-        return "Reconcile the previous submission at IBKR."
-    if config.AUDIT_MODE:
-        return "Order submission is disabled in the offline audit."
-    if config.previous_cockpit_active():
-        return "The previous cockpit still owns the paper session."
-    if not state.algo_running or not state.ibkr_connected:
-        return "Start the paper runner for a fresh review."
-    if not view or not view.recent or view.issues() or view.snapshot.account_id != prop["account_id"]:
-        return "Waiting for a complete reading of the same paper account."
-    if view.unprotected():
-        return "Verify existing stop and target coverage at IBKR."
-    if any(r["symbol"] == prop["symbol"] for r in
-           (*view.positions, *view.orders, *journal.open_trades())):
-        return "A position or order on this ticker needs review."
-    if view.size(prop["currency"], prop["entry_ref"], prop["stop_price"]) < prop["quantity"]:
-        return "Insufficient cash, risk capacity or FX information."
-    return ""
-
-
-def _render_propositions(state, journal, view, ambiguous):
+def _render_propositions(journal):
     pending = journal.pending_propositions()
-    theme.section("Buy proposals", f"{len(pending)} pending · individual approval only")
+    theme.section("Automatic entries", f"{len(pending)} recorded signals awaiting execution conditions")
     if not pending:
-        st.caption("No pending buy. Activate a rule in Strategies to allow proposals.")
+        st.caption("No pending entry. Activated rules will trade when their entry conditions are met.")
+        return
     _, specs = load_live_specs()
+    rows = []
     for prop in pending:
-        pid, symbol = prop["id"], prop["symbol"]
+        symbol = prop["symbol"]
+        decision = journal.decision(symbol)
         spec = specs.get(symbol)
-        currency = prop["currency"] or "currency unrecorded"
-        issue = _approval_block(prop, state, journal, view, spec, ambiguous)
-        with st.container(border=True, key=f"pit_proposal_{pid}"):
-            price, stop, target = prop["entry_ref"], prop["stop_price"], prop["target_price"]
-            kind = "DAY limit" if prop["decision_id"] else "Reference"
-            detail = f"{prop['strategy_key'] or '—'} · {prop['session_date']} NY · #{pid}"
-            theme.proposal(symbol, prop["quantity"], currency, detail, kind, price, stop, target)
-            st.caption(f"Stop loss {_pct_from_entry(stop, price)} · "
-                       f"Take profit {_pct_from_entry(target, price)} from entry")
-            if prop["currency"]:
-                qty = prop["quantity"]
-                st.caption(f"Order value {qty * price:,.2f} {currency} · "
-                           f"Risk to stop {qty * (price - stop):,.2f} {currency} before costs or gaps")
-            elif spec:
-                st.caption(f"Current listing uses {spec.currency}. Confirm the historical currency at IBKR.")
-            if prop.get("rationale"):
-                if not prop["decision_id"]:
-                    with st.expander("Archived signal · legacy exit wording may differ"):
-                        st.caption(prop["rationale"])
-                else:
-                    st.caption(prop["rationale"])
-            if issue:
-                st.caption(f"Approval unavailable · {issue}")
-            else:
-                st.caption("IBKR paper · GTC stop and target. Approval checks the account, "
-                           "impact, risk and a new quote. Market data may be delayed.")
-            approve, reject = st.columns(2)
-            if approve.button(f"Approve {symbol}", disabled=bool(issue), key=f"approve_{pid}",
-                              width="stretch", type="primary") and not issue:
-                with st.spinner("Rechecking this order…"):
-                    result = state.algo_runner.approve_proposition(pid)
-                if result["ok"]:
-                    theme.receipt("success", f"{symbol} submitted. Check fills and exits at IBKR.")
-                else:
-                    theme.receipt("error", result["error"])
-            if reject.button(f"Discard {symbol}", key=f"reject_{pid}", width="stretch"):
-                if journal.discard_proposition(pid):
-                    theme.receipt("success", f"{symbol} discarded for {prop['session_date']} NY.")
-                else:
-                    theme.receipt("warning", "Proposal already reserved or resolved.")
+        active = (spec and authorized(spec, decision, automatic=True)
+                  and decision["id"] == prop["decision_id"])
+        rows.append({
+            "Stock": symbol, "Strategy": prop["strategy_key"], "Qty": prop["quantity"],
+            "Currency": prop["currency"], "Entry limit": prop["entry_ref"],
+            "Stop": prop["stop_price"], "Target": prop["target_price"],
+            "Stop %": _pct_from_entry(prop["stop_price"], prop["entry_ref"]),
+            "Target %": _pct_from_entry(prop["target_price"], prop["entry_ref"]),
+            "Status": "Awaiting execution conditions" if active else "Strategy activation required",
+        })
+    st.dataframe(rows, hide_index=True, width="stretch", placeholder="—")
+    st.caption("See Journal for submission receipts and historical signals.")
 
 
 def render_alerts(journal, view):
@@ -230,7 +225,12 @@ def render_alerts(journal, view):
     if view:
         if view.issues():
             st.warning(" · ".join(view.issues()))
-        if missing := view.unprotected():
+        shorts = [p for p in view.positions or [] if p["position"] < 0]
+        if shorts:
+            names = ", ".join(f"{p['symbol']} {p['position']:g}" for p in shorts)
+            st.error(f"Short position reported by IBKR · {names}. New entries blocked. "
+                     "Check the paper account and execution history. No automatic close.")
+        if missing := sorted(set(view.unprotected()) - {p["symbol"] for p in shorts}):
             st.error("Verify GTC stop and target coverage at IBKR · " + ", ".join(missing))
     rows = view.reconciliation(journal) if view else journal.open_trades()
     if rows:

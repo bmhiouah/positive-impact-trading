@@ -229,6 +229,15 @@ def refresh_snapshot() -> bool:
 
 @_single_gateway
 def sync_data(symbols: Optional[list[str]] = None) -> bool:
+    state = get_state()
+    if state.algo_running and state.algo_runner is not None:
+        try:
+            state.last_sync = state.algo_runner.sync_research_data(symbols)
+            state.sync_error = None
+            return True
+        except Exception as exc:
+            state.sync_error = str(exc)
+            return False
     return _manual_read(sync=True, symbols=symbols)
 
 
@@ -252,7 +261,7 @@ def _manual_read(*, sync: bool, symbols=None) -> bool:
             market.universe.ensure_from_specs(specs)
             adapter.listings.load_mappings(market.universe.listing_rows())
             adapter.listings.load_specs(specs)
-            state.last_sync = market.sync(adapter, symbols=symbols)
+            state.last_sync = market.sync(adapter, symbols=symbols, gap_fill=True)
             state.sync_error = None
         view = observe(adapter, journal)
         _refresh_trade_outcomes(adapter)

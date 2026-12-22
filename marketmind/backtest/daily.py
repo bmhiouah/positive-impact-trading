@@ -289,6 +289,21 @@ def run_spec_backtest(
     )
 
 
+def equity_metrics(values):
+    """Metrics on a daily marked account curve, including its initial cash."""
+    equity = np.asarray(values, dtype=float)
+    daily = equity[1:] / equity[:-1] - 1
+    total = float(equity[-1] / equity[0] - 1)
+    drawdown = float(np.max(1 - equity / np.maximum.accumulate(equity)))
+    std = float(daily.std(ddof=1)) if len(daily) > 1 else 0.0
+    return {
+        "return": total,
+        "drawdown": drawdown,
+        "volatility": std * np.sqrt(252),
+        "sharpe": float(daily.mean() / std * np.sqrt(252)) if std > 1e-12 else None,
+    }
+
+
 def run_folder_backtest(
     store,
     directory: Optional[str] = None,

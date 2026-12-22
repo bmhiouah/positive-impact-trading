@@ -27,8 +27,8 @@ macOS with the project Python environment installed. Open
 temporary SQLite copy from the Desktop project if present, otherwise from the
 current project. Select a different file with `--source PATH`.
 
-Gateway access and order submission are disabled. You can replay signals,
-change strategy decisions and discard proposals on the copy. The copy is
+Gateway access and order submission are disabled. You can replay signals
+and change strategy decisions on the copy. The copy is
 discarded when the review server stops. Relaunching starts a fresh review.
 
 ## Paper session
@@ -40,7 +40,7 @@ discarded when the review server stops. Relaunching starts a fresh review.
 | Market data | delayed (type 3) |
 | History | up to five years of daily bars, then gap fills |
 | Journal | `data/marketmind.db` |
-| Entry | individually approved DAY buy limit at the signal close |
+| Entry | DAY buy limit at the signal close for an activated strategy |
 | Exits | GTC stop and GTC take-profit paired by OCA |
 
 The paper account supplies capital. Gateway settings are fixed in
@@ -80,20 +80,24 @@ conda run -n py314 python scripts/run_cockpit.py
 
 ### The three pages
 
-1. **Strategies** shows data coverage and enabled `stocks/*.json` files
-   separately. Sync the tracked universe, check impact inputs, compare rules
-   and open the replay. Activate, pause or exclude a rule with a reason.
+1. **Strategies** opens the global ranking of every stored asset and six entry
+   rules over 1, 3, 6 and 12 months plus all usable history. Sort by return,
+   volatility, drawdown or Sharpe. It also compares all eligible walk-forward
+   methods, their development results and the frozen leaders' reserved year.
+   Update data & backtests gap-fills history through the single paper session.
+   Open a ranked pair in Trading or inspect its replay and impact inputs.
    A file change requires fresh approval. A paused ticker stays paused on reload.
-2. **Trading** reads the account with the runner stopped. Start the runner
-   to refresh the same view and generate proposals. Review the quantity,
-   limit, currency, risk, stop and target before choosing **Approve** or **Discard** for each buy.
-   A discard holds for the New York session.
+2. **Trading** displays recommendations by ticker from walk-forward selection
+   and recent rule replays, alongside the current signal. Choose and activate
+   a strategy for each ticker. While running, the algo submits eligible
+   protected paper entries automatically. Existing manual authorizations
+   require a new activation for automatic execution.
 3. **Journal** records strategy decisions and their parameters, proposal
    status, order receipts, matched executions, alerts and daily account values.
    Simulation results stay in Strategies.
 
-Manual sync and account reads are disabled while the runner uses the single
-Gateway connection. Stopping leaves broker orders in place and stops trailing
+Account reads are disabled while the runner uses the single Gateway connection.
+Research sync reuses the runner's session while running. Stopping leaves broker orders in place and stops trailing
 updates. Check any flagged exposure or missing protection directly at IBKR.
 
 ## Data and strategies
@@ -107,7 +111,7 @@ active instrument with bar count, freshness, quote, fundamentals and status
 
 When fundamentals are unavailable, enter verified inputs under
 **Strategies → Review impact inputs**. The runner checks the impact policy
-again at approval. Only eligible stocks and approved ETFs can be proposed.
+again at order submission. Only eligible stocks and approved ETFs can be traded.
 
 For each enabled file the cockpit compares six signals (m12, m6, m3, trend,
 breakout, dip) over the latest 126 completed bars. It highlights the highest
@@ -166,7 +170,7 @@ after gross equity as cash and other assets. Currency conversion requires a
 fresh broker rate. Incomplete or stale readings block entries.
 
 `paper_decisions` records the chosen rule, parameters, policy version and
-reason. `paper_propositions` reserves the individual approval before dispatch.
+reason. `paper_propositions` reserves an authorized strategy signal before dispatch.
 An uncertain receipt blocks new submissions until reconciliation. A matching
 receipt or complete working bracket can be recovered without resending.
 `paper_orders` records the order IDs and `paper_executions` deduplicates

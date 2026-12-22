@@ -176,7 +176,7 @@ class MarketDataService:
                 )
                 total_bars += bars_count
                 if not bars_count:
-                    warning = "No daily bars returned"
+                    status, error = "error", "No daily bars returned by IBKR"
             except Exception as exc:  # noqa: BLE001 - one bad ticker is not fatal
                 status, error = "error", str(exc)
                 logger.warning("Data sync failed for %s: %s", symbol, exc)
@@ -420,7 +420,7 @@ class MarketDataService:
             row[0]: row[1]
             for row in c.execute(
                 """SELECT symbol, MAX(completed_at) FROM data_updates
-                   WHERE status IN ('ok', 'partial') GROUP BY symbol"""
+                   WHERE status IN ('ok', 'partial') AND records_inserted > 0 GROUP BY symbol"""
             )
         }
         fundamentals = {

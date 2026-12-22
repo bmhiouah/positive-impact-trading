@@ -1251,7 +1251,7 @@ class IBKRAdapter:
         if (config.gateway_blocked() or order_intent.side.value != "BUY" or not self._claim_entry
                 or not order_intent.order_ref or not order_intent.limit_price):
             return {"approved": False, "submitted": False, "order_id": None,
-                    "rejection_reason": "A reserved individual paper approval is required"}
+                    "rejection_reason": "A reserved paper entry authorization is required"}
         decision: ExecutionDecision = self._engine.submit(order_intent)
         if not decision.verdict.approved:
             return {

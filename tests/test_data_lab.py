@@ -150,6 +150,14 @@ def test_one_bad_symbol_does_not_abort_the_batch(lab) -> None:
     assert market.coverage()[0]["status"] == "empty"
 
 
+def test_empty_history_response_is_not_a_successful_refresh(lab) -> None:
+    _, market = lab
+    result = market.sync(FakeAdapter(bars=0), symbols=["AAPL"])
+    assert result["ok"] == 0
+    assert result["results"][0]["status"] == "error"
+    assert not next(row for row in market.coverage() if row["symbol"] == "AAPL")["fresh"]
+
+
 def test_manual_compliance_data_preserves_api_metadata(lab, store) -> None:
     _, market = lab
     market.sync(FakeAdapter(bars=5), symbols=["AAPL"])

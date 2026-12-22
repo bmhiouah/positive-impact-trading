@@ -15,12 +15,19 @@ _SIMULATED_CAPITAL = 100_000.0
 
 
 @st.cache_data(max_entries=128, show_spinner=False)
-def _compare(_store, path, stamp, session, spec):
+def _compare(_store, path, stamp, session, spec, sessions):
     """Cache by database, last bar ingestion, session and file parameters."""
     return {
-        entry: run_spec_backtest(_store, variant(spec, entry), equity=_SIMULATED_CAPITAL)
+        entry: run_spec_backtest(_store, variant(spec, entry), equity=_SIMULATED_CAPITAL, sessions=sessions)
         for entry in contest.ENTRIES
     }
+
+
+def compare_rules(store, spec, session, sessions=config.BACKTEST_SESSIONS):
+    stamp = store.conn.execute("""SELECT COUNT(*), MAX(ingested_at), MAX(timestamp)
+        FROM price_bars WHERE symbol=? AND bar_size=?""",
+        (spec.ticker, config.HISTORY_BAR_SIZE)).fetchone()
+    return _compare(store, str(store.db_path), stamp, session, spec, sessions)
 
 
 def _candidate(results):
@@ -35,6 +42,8 @@ def _decision_label(spec, decision):
     if decision["decision"] == "active" and not authorized(spec, decision):
         return "Parameters changed"
     entry = selected_spec(decision["parameters"]).entry
+    if decision["decision"] == "active" and not authorized(spec, decision, automatic=True):
+        return f"Activation required · {entry}"
     return f"{decision['decision'].title()} · {entry}"
 
 
@@ -42,10 +51,7 @@ def _recommendations(store, journal, specs, active):
     rows, all_results = [], {}
     for spec in specs:
         symbol = spec.ticker
-        stamp = store.conn.execute("""SELECT COUNT(*), MAX(ingested_at), MAX(timestamp)
-            FROM price_bars WHERE symbol=? AND bar_size=?""",
-            (symbol, config.HISTORY_BAR_SIZE)).fetchone()
-        results = _compare(store, str(store.db_path), stamp, momentum.session_day(), spec)
+        results = compare_rules(store, spec, momentum.session_day())
         all_results[symbol] = results
         best = _candidate(results)
         state = _decision_label(spec, journal.decision(symbol))
@@ -171,9 +177,9 @@ def _decision(journal, spec, entry, decision, enabled, result, eligible):
         st.warning("Ticker paused. Reactivate it under coverage before activating a strategy.")
     if decision:
         st.caption(f"Last decision · {decision['at_utc'][:10]} · {decision['reason']}")
-    st.caption("One rule per ticker. A new decision replaces the previous one and expires "
-               "pending proposals for this ticker. Broker protections stay in place.")
-    payload = parameters(spec, entry)
+    st.caption("Activation authorizes automatic paper entries when the algo runs. "
+               "One rule per ticker. Pause prevents new entries while existing protections remain active.")
+    payload = parameters(spec, entry, automatic=True)
     reason = st.text_input("Reason for this decision", key=f"reason_{symbol}_{entry}",
                            placeholder="What supports your choice?")
     cols = st.columns(3)

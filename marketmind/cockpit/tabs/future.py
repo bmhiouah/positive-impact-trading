@@ -7,7 +7,7 @@ import streamlit as st
 from marketmind import config
 from marketmind.cockpit import theme
 from marketmind.cockpit.state import get_market
-from marketmind.cockpit.tabs import data_lab, strategies, walk_forward
+from marketmind.cockpit.tabs import data_lab, research_overview, strategies, walk_forward
 from marketmind.live_specs import authorized, load_live_specs
 
 
@@ -16,28 +16,30 @@ def render(store, state, journal, view):
     coverage = market.coverage()
     active = set(market.universe.symbols())
     specs, _ = load_live_specs()
-    count = sum(s.ticker in active and authorized(s, journal.decision(s.ticker)) is not None
+    count = sum(s.ticker in active and authorized(s, journal.decision(s.ticker), automatic=True) is not None
                 for s in specs)
-    theme.heading("Strategies", "Activation allows proposals. Each paper order still needs your approval.")
+    theme.heading("Strategies", "Research individual rules and selection methods for automatic paper trading.")
     theme.pills([
         theme.pill(f"{len(coverage)} tracked instruments"),
         theme.pill(f"{len(specs)} enabled stock files"),
         theme.pill(f"{count} strategies active", "ok" if count else "mute"),
     ])
-    st.session_state.setdefault("research_view", "Single rules")
-    study = st.segmented_control("Strategy research", ["Single rules", "Walk-forward"],
+    data_lab._render_sync(state)
+    st.session_state.setdefault("research_view", "Overview")
+    study = st.segmented_control("Strategy research", ["Overview", "Single rules", "Walk-forward"],
                                  key="research_view", required=True,
                                  label_visibility="collapsed", width="stretch")
-    if not specs:
+    if study == "Overview":
+        research_overview.render(store, market, journal)
+    elif not specs:
         st.warning("No valid enabled stock files found. Check stocks/*.json.")
     elif study == "Walk-forward":
         walk_forward.render(store, journal, specs, active)
     else:
         theme.section("Candidates by ticker", f"Simulation · last {config.BACKTEST_SESSIONS} completed sessions")
         strategies.render_ideas(store, journal, specs, active)
-    theme.section("Market data", "Coverage is separate from permission to propose buys")
+    theme.section("Market data", "Coverage and ticker eligibility")
     with st.expander("Coverage and sync"):
-        data_lab._render_sync(state)
         if coverage:
             listings = market.universe.listing_rows()
             st.dataframe(data_lab._coverage_table([

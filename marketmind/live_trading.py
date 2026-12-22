@@ -1,4 +1,4 @@
-"""One paper Gateway session, file-driven signals and individual approvals.
+"""One paper Gateway session, file-driven signals and strategy authorizations.
 
 The background thread owns the adapter. A separate operation lock serializes
 cycles and human approvals. SQLite also arbitrates simultaneous reservations
@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 
 class LiveTradingRunner:
-    """Propose only explicitly selected rules and maintain existing brackets."""
+    """Trade explicitly activated rules and maintain existing brackets."""
 
     def __init__(
         self,
@@ -278,6 +278,14 @@ class LiveTradingRunner:
         """Investable universe — enabled ``stocks/*.json`` when present."""
         active = set(self._universe.symbols())
         return [s.ticker for s in self._specs if s.ticker in active]
+
+    def sync_research_data(self, symbols=None):
+        """Refresh research through the runner's existing serialized Gateway session."""
+        with self._operations:
+            if config.gateway_blocked() or not self.is_running() or not self.is_connected():
+                raise RuntimeError("Paper runner disconnected")
+            self._reload_specs()
+            return self._market.sync(self._adapter, symbols=symbols, gap_fill=True)
 
     def _maybe_sync_data(self, force: bool = False) -> None:
         """Gap-fill bars for the investable universe on the open session.
@@ -520,9 +528,25 @@ class LiveTradingRunner:
         for rank, row in enumerate(candidates, start=1):
             row["rank"] = rank
         ids = self._journal.record_propositions(candidates)
-        return {"proposed": len(ids), "submitted": 0, "raised": raised, "decided": True,
+        submitted = 0
+        waiting_for_entry = False
+        for prop in self.pending_propositions():
+            symbol = prop["symbol"]
+            decision = self._journal.decision(symbol)
+            spec = self._specs_by_ticker.get(symbol)
+            if (not spec or not authorized(spec, decision, automatic=True)
+                    or prop["decision_id"] != decision["id"]):
+                continue
+            result = self.approve_proposition(prop["id"], automatic=True)
+            if result["ok"]:
+                submitted += 1
+            else:
+                waiting[symbol] = result["error"]
+                waiting_for_entry |= result.get("status") == "pending"
+        return {"proposed": len(ids), "submitted": submitted, "raised": raised, "decided": True,
                 "signals": len(candidates), "checks": waiting,
-                "waiting": "validation" if self.pending_propositions() else None}
+                "waiting": "entry conditions" if waiting_for_entry else (
+                    "validation" if self.pending_propositions() else None)}
 
     def pending_propositions(self):
         return self._journal.pending_propositions()
@@ -577,17 +601,27 @@ class LiveTradingRunner:
         return ok and self._journal.claim_dispatch(
             intent, account, currency, momentum.session_day(), decision["id"])
 
-    def approve_proposition(self, proposition_id: int) -> Dict[str, Any]:
-        """One click, one committed reservation. No retries after broker dispatch."""
+    def approve_proposition(self, proposition_id: int, *, automatic: bool = False) -> Dict[str, Any]:
+        """Recheck an authorized signal and reserve it before broker dispatch."""
         with self._operations:
             prop = self._journal.get_proposition(proposition_id)
             if not prop or prop["status"] != "pending":
                 return {"ok": False, "error": "Already resolved or reserved"}
             if config.gateway_blocked() or not self.is_running() or not self._adapter.is_connected:
                 return {"ok": False, "error": "Paper runner disconnected"}
+            if automatic:
+                spec = load_live_specs()[1].get(prop["symbol"])
+                decision = self._journal.decision(prop["symbol"])
+                if (not spec or not authorized(spec, decision, automatic=True)
+                        or decision["id"] != prop["decision_id"]):
+                    return {"ok": False, "error": "Automatic strategy authorization changed"}
             try:
                 intent = self._preflight(prop)
             except Exception as exc:
+                if automatic:
+                    # A fresh quote or account read may become available later
+                    # in the same session. No reservation or send occurred.
+                    return {"ok": False, "status": "pending", "error": str(exc)}
                 self._journal.set_proposition_status(proposition_id, "blocked", note=str(exc))
                 return {"ok": False, "status": "blocked", "error": str(exc)}
             if not self.is_running() or not self._journal.reserve(proposition_id):
@@ -617,7 +651,8 @@ class LiveTradingRunner:
                     account_id=prop["account_id"], note=prop["rationale"],
                     currency=prop["currency"], proposition_id=proposition_id)
                 self._journal.set_proposition_status(proposition_id, "submitted",
-                                                     note="Individual approval", expected="sending")
+                                                     note="Activated strategy" if automatic else "Individual approval",
+                                                     expected="sending")
             except Exception as exc:
                 self._journal.set_proposition_status(proposition_id, "uncertain",
                                                      note=str(exc), expected="sending")
